@@ -452,4 +452,24 @@ public class TestPostgresNetworkDAO {
         assertTrue("another user's home listing must select ndexdoi",
                 sql.getValue().contains("ndexdoi"));
     }
+
+    /**
+     * The v3 delete moves a network to the trash; it does not modify it. When it was trashed goes in
+     * trashed_at, and modification_time is left as it was, so a network restored from the trash still
+     * says when its content last changed.
+     */
+    @Test
+    public void testSoftDeleteRecordsTheTrashTimeAndLeavesModificationTimeAlone() throws Exception {
+        FakeJdbc jdbc = new FakeJdbc();
+
+        new PostgresNetworkDAO(jdbc.connection()).deleteNetworkLogical(NET, VIEWER);
+
+        assertEquals(1, jdbc.issued().size());
+        FakeJdbc.Issued delete = jdbc.issued().get(0);
+        assertTrue(delete.sql(), delete.contains(
+                "UPDATE network SET is_deleted = true, show_in_trash = true, trashed_at = ? WHERE \"UUID\" = ?"));
+        assertFalse(delete.sql(), delete.contains("modification_time"));
+        assertTrue(delete.binds().get(1) instanceof java.sql.Timestamp);
+        assertEquals(NET, delete.binds().get(2));
+    }
 }

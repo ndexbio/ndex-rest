@@ -171,11 +171,31 @@ curl -s -o /dev/null -X POST -u "${OWNER}:${OWNER_PW}" -H 'Content-Type: applica
   "${BASE_URL}/v3/files/sharing/members"
 ok "seeded: shared folder, its contents, and a direct-WRITE-under-READ fixture"
 
+# Trash fixtures for schema_update_3.0.5_to_3.0.10. Two networks that end up in the same state on
+# the released image — soft-deleted, not a trash root, still parented in a folder — for opposite
+# reasons, which the migration has to tell apart:
+#   M_V2NET    deleted through the v2 API. Its folder stays live. Not in the bin, files gone: the
+#              migration must detach it, or restoring that folder later would resurrect it.
+#   M_MEMBER   swept into the trash when its folder was force-deleted. A genuine member: it must
+#              keep its parent, or the folder could no longer be restored with its contents.
+M_V2FOLDER=$(curl -s -X POST -u "${OWNER}:${OWNER_PW}" -H 'Content-Type: application/json' \
+  -d '{"name":"mig-v2-delete"}' "${BASE_URL}/v3/files/folders/" | uuid_of)
+M_V2NET=$(curl -s -X POST -u "${OWNER}:${OWNER_PW}" -H 'Content-Type: application/json' \
+  --data-binary "@${FIXTURES_DIR}/C. burnetii Network.cx2" \
+  "${BASE_URL}/v3/networks?folderId=${M_V2FOLDER}" | uuid_of)
+M_TRASHFOLDER=$(curl -s -X POST -u "${OWNER}:${OWNER_PW}" -H 'Content-Type: application/json' \
+  -d '{"name":"mig-trashed"}' "${BASE_URL}/v3/files/folders/" | uuid_of)
+M_MEMBER=$(curl -s -X POST -u "${OWNER}:${OWNER_PW}" -H 'Content-Type: application/json' \
+  --data-binary "@${FIXTURES_DIR}/C. burnetii Network.cx2" \
+  "${BASE_URL}/v3/networks?folderId=${M_TRASHFOLDER}" | uuid_of)
+[[ -n "${M_V2FOLDER}" && -n "${M_V2NET}" && -n "${M_TRASHFOLDER}" && -n "${M_MEMBER}" ]] \
+  || die "could not seed the trash fixtures on the released image"
+
 # Let indexing finish on the OLD image before the container goes away. NdexServerQueue persists
 # its tasks in the database, so a task still queued here would replay under the new build and
 # write parentUuid onto the document before the backfill ran — making the pre-reindex assertion
 # below pass or fail depending on timing rather than on behaviour.
-for N in "${M_NET}" "${M_NET2}"; do
+for N in "${M_NET}" "${M_NET2}" "${M_V2NET}" "${M_MEMBER}"; do
   WAITED=0
   until curl -s -u "${OWNER}:${OWNER_PW}" "${BASE_URL}/v3/networks/${N}/summary" | grep -q '"completed":true'; do
     WAITED=$((WAITED+2))
@@ -183,6 +203,15 @@ for N in "${M_NET}" "${M_NET2}"; do
     sleep 2
   done
 done
+# The deletes need loaded networks (a loading network is locked), so they come after the wait above
+# and before the drain below, which then also covers the index tasks they queue.
+[[ "$(code -X DELETE -u "${OWNER}:${OWNER_PW}" "${BASE_URL}/v2/network/${M_V2NET}")" =~ ^2 ]] \
+  || die "v2 delete of the trash fixture failed on the released image"
+[[ "$(code -X DELETE -u "${OWNER}:${OWNER_PW}" "${BASE_URL}/v3/files/folders/${M_TRASHFOLDER}?force=true")" =~ ^2 ]] \
+  || die "forced delete of the trash fixture folder failed on the released image"
+expect "released image: the v2-deleted network is still parented in its folder (what the migration fixes)" \
+  "$(psql_mig "SELECT parent FROM core.network WHERE \\\"UUID\\\"='${M_V2NET}'")" "${M_V2FOLDER}"
+
 until [[ "$(psql_mig "SELECT count(*) FROM core.task WHERE status='QUEUED' OR status='PROCESSING'")" == "0" ]]; do
   WAITED=$((WAITED+2))
   [[ ${WAITED} -ge 240 ]] && die "index tasks were still pending on the released image"
@@ -207,11 +236,37 @@ start_container "${CURRENT_IMAGE}"
 ok "current build started on the pre-existing data volume"
 
 expect "schema advanced to the current version in one boot" \
-  "$(psql_mig "SELECT version FROM core.schema_version ORDER BY applied_at DESC LIMIT 1")" "3.0.5"
+  "$(psql_mig "SELECT version FROM core.schema_version ORDER BY applied_at DESC LIMIT 1")" "3.0.10"
 expect "no data was lost across the upgrade" \
   "$(psql_mig "SELECT count(*) FROM core.network WHERE is_deleted=false")" "${PRE_NETS}"
 expect "network_parent_idx exists" \
   "$(psql_mig "SELECT count(*) FROM pg_indexes WHERE schemaname='core' AND indexname='network_parent_idx'")" 1
+
+# schema_update_3.0.5_to_3.0.10: trash indexes, the trash-flag invariants, the v2-delete data fix,
+# and trashed_at.
+expect "trash indexes exist (trashed children by parent, trash roots by owner)" \
+  "$(psql_mig "SELECT count(*) FROM pg_indexes WHERE schemaname='core' AND indexname IN ('folder_trashed_parent_idx','network_trashed_parent_idx','shortcut_trashed_parent_idx','folder_trash_root_idx','network_trash_root_idx','shortcut_trash_root_idx')")" 6
+expect "trash-flag constraints exist on folder, network and shortcut" \
+  "$(psql_mig "SELECT count(*) FROM pg_constraint WHERE conname IN ('folder_trash_root_is_deleted','network_trash_root_is_deleted','shortcut_trash_root_is_deleted')")" 3
+expect "a network deleted through the v2 API was detached from its live folder" \
+  "$(psql_mig "SELECT coalesce(parent::text,'home') FROM core.network WHERE \\\"UUID\\\"='${M_V2NET}'")" "home"
+expect "a network trashed along with its folder kept its parent" \
+  "$(psql_mig "SELECT parent FROM core.network WHERE \\\"UUID\\\"='${M_MEMBER}'")" "${M_TRASHFOLDER}"
+# trashed_at. The released image kept the trash time in modification_time, so that is the only place
+# the migration can take it from for what is already in the bin. Only the root gets one: a member
+# expires with its root, and a network deleted through the v2 API is not in the bin at all.
+expect "trashed_at exists on folder, network and shortcut" \
+  "$(psql_mig "SELECT count(*) FROM information_schema.columns WHERE table_schema='core' AND column_name='trashed_at' AND table_name IN ('folder','network','shortcut')")" 3
+expect "trash-time constraints exist on folder, network and shortcut" \
+  "$(psql_mig "SELECT count(*) FROM pg_constraint WHERE conname IN ('folder_trash_root_has_trashed_at','network_trash_root_has_trashed_at','shortcut_trash_root_has_trashed_at')")" 3
+expect "a folder trashed on the released image got its trash time from modification_time" \
+  "$(psql_mig "SELECT (trashed_at = modification_time)::text FROM core.folder WHERE \\\"UUID\\\"='${M_TRASHFOLDER}'")" "true"
+expect "a network trashed along with that folder has no trash time of its own" \
+  "$(psql_mig "SELECT coalesce(trashed_at::text,'none') FROM core.network WHERE \\\"UUID\\\"='${M_MEMBER}'")" "none"
+expect "a network deleted through the v2 API has no trash time" \
+  "$(psql_mig "SELECT coalesce(trashed_at::text,'none') FROM core.network WHERE \\\"UUID\\\"='${M_V2NET}'")" "none"
+expect "every trash root has a trash time, and nothing else does" \
+  "$(psql_mig "SELECT (SELECT count(*) FROM core.folder WHERE show_in_trash <> (trashed_at IS NOT NULL)) + (SELECT count(*) FROM core.network WHERE show_in_trash <> (trashed_at IS NOT NULL)) + (SELECT count(*) FROM core.shortcut WHERE show_in_trash <> (trashed_at IS NOT NULL))")" 0
 # The archive is created by schema_update_3.0.3_to_3.0.5 with CREATE TABLE IF NOT EXISTS ... AS
 # SELECT, so it only captures anything on a span that crosses 3.0.5. From a later base the table is
 # already there and the statement is a no-op — asserting a row count then would assert nothing.
@@ -277,6 +332,17 @@ PRE_MERGE_DOCS=$(docker exec "${CONTAINER}" bash -c "curl -s 'http://localhost:8
 [[ "${PRE_MERGE_DOCS}" -gt 0 ]] \
   && ok "private-nfs still holds its ${PRE_MERGE_DOCS} pre-upgrade documents (rollback path intact)" \
   || die "the rebuild emptied private-nfs — the rollback path for this release is gone"
+
+# Restoring a folder that went to the trash under the released build. This comes last on purpose:
+# a restore re-indexes what it brings back, and the search assertions above measure an index that
+# nothing but the documented rebuild has written to.
+expect "a folder trashed before the upgrade restores under the new build" \
+  "$(code -X POST -u "${OWNER}:${OWNER_PW}" -H 'Content-Type: application/json' \
+       -d "{\"folders\":[\"${M_TRASHFOLDER}\"]}" "${BASE_URL}/v3/files/trash/restore")" 204
+expect "and brings back the network that was trashed with it" \
+  "$(psql_mig "SELECT is_deleted FROM core.network WHERE \\\"UUID\\\"='${M_MEMBER}'")" "f"
+expect "while the v2-deleted network stays deleted" \
+  "$(psql_mig "SELECT is_deleted FROM core.network WHERE \\\"UUID\\\"='${M_V2NET}'")" "t"
 
 echo ""
 echo -e "${GREEN}${BOLD}================================================${NC}"

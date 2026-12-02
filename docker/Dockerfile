@@ -113,6 +113,12 @@ RUN chmod +x /usr/local/bin/start.sh
 COPY docker/scripts/schema_upgrade.sh /usr/local/bin/schema_upgrade.sh
 RUN chmod +x /usr/local/bin/schema_upgrade.sh
 
+# ── Trash retention ───────────────────────────────────────────────────────────
+# Nothing in the container runs this by itself: a scheduler on the host does, e.g. cron with
+# `docker exec <container> purge-expired-trash.sh`. See docker/RUNBOOK.md, "Trash retention".
+COPY docker/scripts/purge-expired-trash.sh /usr/local/bin/purge-expired-trash.sh
+RUN chmod +x /usr/local/bin/purge-expired-trash.sh
+
 # ── Image metadata ────────────────────────────────────────────────────────────
 EXPOSE 8085 1025 8025 5432 8983 9000
 

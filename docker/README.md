@@ -392,6 +392,16 @@ docker restart ndex
 
 Or with a bind-mounted config directory, edit the host-side file and restart. Note: even at `Log-Level=DEBUG`, Tomcat server internals are capped at INFO to avoid flooding the log stream with server-level noise.
 
+### Trash Retention
+
+Items stay in the trash for `TrashRetentionDays` days (`/apps/ndex/config/ndex.properties`; 30 when absent, `0` switches retention off) and can then be permanently deleted. **The container does not do this by itself.** Nothing is deleted until a scheduled job on the host runs the script shipped in the image, normally once a night:
+
+```
+15 3 * * *  docker exec ndex purge-expired-trash.sh >> /var/log/ndex-trash-retention.log 2>&1
+```
+
+Run `docker exec ndex purge-expired-trash.sh --dry-run` first: the first real run deletes everything that is already older than the window. See ["Trash retention" in the runbook](./RUNBOOK.md#trash-retention) for the setup steps, Kubernetes, and how to read the log.
+
 ### Keycloak Log Level
 
 Keycloak logging is split across two controls:

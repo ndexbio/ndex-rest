@@ -121,9 +121,12 @@ public interface NetworkSetFolderService {
 			throws SQLException, NdexException;
 
 	/**
-	 * Deletes a set, trashing the folder and everything in it.
+	 * Deletes a set, trashing the folder and everything live in it. Anything in the folder that is
+	 * already in the trash is left as it is.
 	 *
 	 * @return every id affected, so the caller can clear their Solr docs
+	 * @throws org.ndexbio.model.exceptions.ForbiddenOperationException when a network owned by someone
+	 *         other than the set's owner is parented in the folder; nothing is deleted
 	 */
 	DeletedFileIds deleteSet(UUID folderId) throws SQLException, NdexException;
 

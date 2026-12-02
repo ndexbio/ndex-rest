@@ -30,6 +30,7 @@
  */
 package org.ndexbio.rest.services;
 
+import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -41,6 +42,7 @@ import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.sql.SQLException;
 import java.util.Base64;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -48,11 +50,14 @@ import java.util.UUID;
 
 import jakarta.servlet.http.HttpServletRequest;
 
+import org.apache.commons.io.FileUtils;
 import org.apache.commons.io.IOUtils;
 import org.jboss.resteasy.plugins.providers.multipart.InputPart;
 import org.jboss.resteasy.plugins.providers.multipart.MultipartFormDataInput;
 import org.ndexbio.common.models.dao.FolderDAO;
 import org.ndexbio.common.models.dao.NetworkDAO;
+import org.ndexbio.common.models.dao.PurgeResult;
+import org.ndexbio.common.models.dao.RestoredFile;
 import org.ndexbio.common.models.dao.ShortcutDAO;
 import org.ndexbio.common.models.dao.postgresql.UserDAO;
 import org.ndexbio.common.util.NdexUUIDFactory;
@@ -70,6 +75,7 @@ import org.ndexbio.security.GoogleOpenIDAuthenticator;
 import org.ndexbio.security.OAuthAuthenticator;
 import org.ndexbio.task.NdexServerQueue;
 import org.ndexbio.task.SolrTaskDeleteFile;
+import org.ndexbio.task.SolrTaskDeleteFiles;
 import org.ndexbio.task.SolrTaskRebuildFileIdx;
 import org.ndexbio.task.SolrTaskRebuildNetworkIdx;
 import org.slf4j.Logger;
@@ -304,6 +310,58 @@ public abstract class NdexService
 		NdexServerQueue.INSTANCE.addSystemTask(new SolrTaskRebuildFileIdx(
 				fileId, userId, username, visibility, fileType, createOnly, ignoreCxFiles));
 	}
+	/**
+	 * Queues a search re-index for each file a trash operation brought back to life. Each document is
+	 * rebuilt as its own owner, not as the caller: a restored folder can hold shortcuts and subfolders
+	 * that belong to collaborators, and those documents record their owner's name.
+	 */
+	protected void reindexRestoredFiles(Collection<RestoredFile> files)
+			throws SQLException, NdexException, IOException {
+		for (RestoredFile f : files) {
+			// createOnly=false: a large network's per-network query core was dropped when it was
+			// trashed, and a core that somehow survived must be replaced rather than appended to.
+			createFileIndex(f.id(), f.ownerId(), f.ownerName(), f.visibility(), f.type(), false, false);
+		}
+	}
+
+	/**
+	 * Removes the data directories of networks whose rows have been permanently deleted.
+	 *
+	 * <p>Called after the delete is committed: a failure here leaves files nothing refers to any more,
+	 * which is recoverable, whereas removing the files first could leave a live row with no data. For
+	 * the same reason a directory that cannot be removed is logged and skipped rather than failing a
+	 * request whose database work is already done.</p>
+	 */
+	protected static void deleteNetworkFiles(Collection<UUID> networkIds) {
+		String dataRoot = Configuration.getInstance().getNdexRoot() + "/data/";
+		for (UUID networkId : networkIds) {
+			try {
+				FileUtils.deleteDirectory(new File(dataRoot + networkId.toString()));
+			} catch (IOException | RuntimeException e) {
+				logger.error("Failed to delete the data directory of permanently deleted network {}",
+						networkId, e);
+			}
+		}
+	}
+
+	/**
+	 * Finishes a permanent delete from the trash once its transaction is committed: the search
+	 * documents and network files of what was removed, and a re-index of any network handed back to
+	 * its owner. Shared by the trash endpoints and the retention sweep, so the three cannot drift.
+	 *
+	 * @param taskResource the id recorded on the queued index task — the purged item, or the user for
+	 *                     a whole-bin purge
+	 */
+	protected void finishPurge(UUID taskResource, PurgeResult result) throws Exception {
+		// Purging rows does not touch Solr, so clear the docs of everything removed or they linger
+		// as unreachable hits forever (nothing will ever re-index over a deleted UUID).
+		if (!result.purged().isEmpty()) {
+			NdexServerQueue.INSTANCE.addSystemTask(new SolrTaskDeleteFiles(taskResource, result.purged()));
+		}
+		deleteNetworkFiles(result.purged().networks());
+		reindexRestoredFiles(result.released());
+	}
+
 	protected void deleteFileIndex(UUID fileId) throws SQLException, NdexException, IOException {
 
 		NdexServerQueue.INSTANCE.addSystemTask(new SolrTaskDeleteFile(fileId));

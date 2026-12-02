@@ -1488,7 +1488,10 @@ public class NetworkServiceV2 extends NdexService {
     
 	@DELETE
 	@Path("/{networkid}")
-	@Operation(summary = "Delete a Network", description = "Deletes the network specified by networkId.")
+	@Operation(summary = "Delete a Network", description = "Deletes the network specified by networkId. "
+			+ "This delete is final: the network's files are removed and it is NOT moved to the trash, so it "
+			+ "cannot be restored with POST /v3/files/trash/restore. The network is also taken out of the "
+			+ "folder it was in. Use DELETE /v3/networks/{networkid} for a delete that can be undone.")
 	@Produces("application/json")
 
 	public void deleteNetwork(final @PathParam("networkid") String id) throws NdexException, SQLException {
