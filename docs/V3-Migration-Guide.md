@@ -89,7 +89,10 @@ backwards compatibility; v3 is the primary interface going forward.
 - **Visibility tiers (PUBLIC / UNLISTED / PRIVATE)** — a unified visibility model that applies
   to networks, folders, and shortcuts (details in §2).
 - **Trash lifecycle** — move-to-trash, restore, permanent-delete, and clear-all-trash for all
-  file types.
+  file types. A v3 delete goes to the trash unless `permanent=true` is passed. Trash is not kept
+  forever: the server permanently deletes what has been there longer than its retention period
+  (30 days by default, when the operator has scheduled it). `GET /v3/files/trash` reports when
+  each item was trashed in `trashedAt`; its `modificationTime` is unchanged by the trash.
 - **Embedded MCP server at `/mcp`** — a Model Context Protocol server exposing tools for
   LLM-driven network and folder management.
 - **Token authentication** — v3 accepts Keycloak OIDC bearer tokens in addition to the basic
@@ -204,7 +207,7 @@ The v2 `network_set` tables are no longer the storage behind these endpoints; fo
 |---|---|---|
 | `POST /v2/networkset` | **Live** | Creates a **folder** at your home root. The returned id resolves at `GET /v3/files/folders/{id}` |
 | `PUT /v2/networkset/{id}` | **Live** | Renames/redescribes the folder, preserving its parent. An omitted `description` is left unchanged (the legacy endpoint cleared it) — send `""` to clear. 401 if the set belongs to someone else, 404 if it is in the trash |
-| `DELETE /v2/networkset/{id}` | **Live** | Trashes the folder **and everything in it**; recoverable via `POST /v3/files/trash/restore` |
+| `DELETE /v2/networkset/{id}` | **Live** | Trashes the folder **and everything in it**; recoverable via `POST /v3/files/trash/restore`. `403`, deleting nothing, while a network owned by another user is parented in the folder |
 | `GET /v2/networkset/{id}` | **Live** | Reads the folder; `networks` is the union of its network-shortcut targets and any networks parented in it |
 | `POST /v2/networkset/{id}/members` | **Live** | Adds each network as a **shortcut**. Every id must be readable by you, or the whole request is rejected |
 | `DELETE /v2/networkset/{id}/members` | **Live** | Permanently deletes the member **shortcut**; a network parented *in* the folder is **moved to your home root** instead |
@@ -245,7 +248,9 @@ Everything else about these endpoints round-trips. Three *behaviors* are narrowe
   request if one fails. The legacy documentation always claimed this rule; nothing enforced it.
 
 And one is broader than you may expect: `DELETE /v2/networkset/{id}` deletes the folder's *contents*,
-not just the set header. Networks you moved into the folder go to the trash with it.
+not just the set header. Networks you moved into the folder go to the trash with it. It is refused
+with `403` while the folder holds a network that belongs to another user, since only a network's owner
+can delete it; shortcuts to other users' networks do not block it.
 
 ### Why still migrate to the v3 endpoints
 
@@ -365,6 +370,18 @@ body (previously unspecified):
 
 - `POST /v2/search/network` and `POST /v2/search/network/genes`
 - `POST /v2/batch/network/summary` and `POST /v2/batch/network/permission`
+
+### Deleting a network: v2 is final, v3 goes to the trash
+
+- **`DELETE /v2/network/{networkid}` is unchanged in what callers see, and it is final.** The
+  network's files are removed and the network is **not** placed in the trash: it does not appear in
+  `GET /v3/files/trash` and cannot be brought back with `POST /v3/files/trash/restore`. It is also
+  taken out of the folder it was in.
+- **`DELETE /v3/networks/{networkid}` is the recoverable delete.** It moves the network to its
+  owner's trash, from which the owner can restore it until the retention period ends. Pass
+  `permanent=true` to delete immediately instead. A restored network keeps the modification time
+  it had before it was deleted.
+- A v2 client that wants its users to be able to undo a delete has to switch to the v3 endpoint.
 
 ### Response / model changes
 

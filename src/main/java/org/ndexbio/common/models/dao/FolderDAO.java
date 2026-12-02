@@ -6,6 +6,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
+import org.ndexbio.model.exceptions.ForbiddenOperationException;
 import org.ndexbio.model.exceptions.NdexException;
 import org.ndexbio.model.exceptions.ObjectNotFoundException;
 import org.ndexbio.model.exceptions.UnauthorizedOperationException;
@@ -41,16 +42,25 @@ public interface FolderDAO extends AutoCloseable {
 	/**
 	 * Deletes a folder, optionally cascading over its whole subtree.
 	 *
+	 * <p>Only live rows are part of the delete. Anything inside the folder that is already in the
+	 * trash was put there on its own: a soft delete leaves it untouched, and a permanent delete moves
+	 * it to its owner's home, where it stays trashed.</p>
+	 *
 	 * @param force     when true, delete the folder even if it has children, cascading to every
-	 *                  descendant folder, network and shortcut at any depth; when false a non-empty
-	 *                  folder is rejected with {@link SQLException}
+	 *                  live descendant folder, network and shortcut at any depth; when false a
+	 *                  non-empty folder is rejected with {@link SQLException}
 	 * @param permanent when true the rows are physically removed; when false they are marked
 	 *                  {@code is_deleted=true} and the named folder also gets {@code show_in_trash=true}
-	 * @return the ids actually affected, grouped by type, so the caller can clear their Solr docs.
-	 *         The named folder is always included in {@code folders()}; descendants appear only when
-	 *         {@code force} is true.
+	 *                  and its {@code trashed_at}. A soft delete writes no {@code modification_time}.
+	 * @return the ids actually affected, grouped by type, so the caller can clear their Solr docs
+	 *         and, after a permanent delete, remove the networks' data directories. The named folder
+	 *         is always included in {@code folders()}; descendants appear only when {@code force} is
+	 *         true.
+	 * @throws ForbiddenOperationException when {@code force} is true and the folder tree holds a live
+	 *         network owned by someone other than the folder's owner. Shortcuts and subfolders owned
+	 *         by others do not block the delete.
 	 */
-	DeletedFileIds deleteFolder(UUID folderId, boolean force, boolean permanent) throws SQLException;
+	DeletedFileIds deleteFolder(UUID folderId, boolean force, boolean permanent) throws SQLException, NdexException;
 	
 	void updateFolder(UUID folderId, String name, UUID parentId, UUID ownerId, String description) throws SQLException, JsonProcessingException, NdexException;
 	

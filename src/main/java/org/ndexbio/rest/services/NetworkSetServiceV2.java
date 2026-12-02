@@ -154,10 +154,13 @@ public class NetworkSetServiceV2 extends NdexService {
 			description = FOLDER_BACKED_DESC
 			+ " Soft-deletes the **folder and everything in it** — subfolders, shortcuts, and any networks "
 			+ "parented inside it — into the trash, recoverable with POST /v3/files/trash/restore. This is "
-			+ "not merely the removal of a set header.",
+			+ "not merely the removal of a set header. Refused with 403, deleting nothing, while a network "
+			+ "owned by another user is parented inside the folder: only a network's owner can delete it. "
+			+ "Shortcuts to other users' networks do not block the delete.",
 			deprecated = true)
 	@ApiResponse(responseCode = "204", description = "The network set was deleted")
 	@ApiResponse(responseCode = "401", description = "Unauthorized — the caller is not the owner of this network set")
+	@ApiResponse(responseCode = "403", description = "A network owned by another user is parented inside the folder")
 	@Produces("application/json")
 	public void deleteNetworkSet(@PathParam("networksetid") final String networkSetIdStr) throws Exception {
 

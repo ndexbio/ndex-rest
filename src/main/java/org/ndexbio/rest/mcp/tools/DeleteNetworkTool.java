@@ -43,9 +43,11 @@ public class DeleteNetworkTool {
     private static final String TOOL_DESCRIPTION =
         "Delete an NDEx network identified by its UUID from the NDEx repository. " +
         "Use when a user or agent wants to remove a network they own from their NDEx account. " +
-        "Supports soft deletion, which logically removes the network while retaining underlying data, " +
+        "Supports soft deletion, which moves the network to the owner's trash, " +
         "and permanent deletion, which irrecoverably removes the network record, all associated files, " +
         "and its search index entry from storage. " +
+        "A network in the trash can be restored by its owner, but not indefinitely: the server " +
+        "permanently deletes trash older than its retention period (30 days by default). " +
         "When the permanent option is omitted or false a soft deletion is performed; " +
         "when permanent is true the operation cannot be undone. " +
         "Authentication is required and the caller must own the network; returns a 401 Unauthorized " +
@@ -53,7 +55,7 @@ public class DeleteNetworkTool {
         "Returns an error response if the network does not exist, is locked by another process, " +
         "or is marked read-only.\n\n" +
         "## Examples\n\n" +
-        "Example 1 — Soft-delete a network (default, reversible):\n" +
+        "Example 1 — Soft-delete a network (default; restorable from the trash until the retention period ends):\n" +
         "Prompt: 'Delete my NDEx network'\n" +
         "{\"networkId\": \"f93f402c-86d4-11e7-a10d-0ac135e8bacf\"}\n\n" +
         "Example 2 — Permanently delete a network and all its files:\n" +
@@ -76,8 +78,9 @@ public class DeleteNetworkTool {
             .property("permanent", new McpSchema.InputProperty("boolean",
                 "Optional. When true, permanently removes the network record, all associated files, " +
                 "and its search index entry from storage — this operation cannot be undone. " +
-                "When false or omitted, performs a soft deletion: the network is logically marked as " +
-                "deleted but underlying data is retained. Defaults to false when omitted.\n\n" +
+                "When false or omitted, performs a soft deletion: the network moves to the owner's " +
+                "trash, from which it can be restored until the server's retention period ends " +
+                "(30 days by default). Defaults to false when omitted.\n\n" +
                 "Examples: false, true"))
             .build());
 
@@ -155,7 +158,8 @@ public class DeleteNetworkTool {
         @JsonPropertyDescription(
             "Whether the deletion was permanent (true) or a soft deletion (false). " +
             "A permanent deletion irrecoverably removes all network data and files; " +
-            "a soft deletion logically marks the network as deleted while retaining underlying data.\n\n" +
+            "a soft deletion moves the network to the owner's trash, where it stays restorable " +
+            "until the server's retention period ends.\n\n" +
             "Examples: false, true")
         @JsonProperty("permanent")
         Boolean permanent,

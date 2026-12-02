@@ -252,8 +252,17 @@ public class PostgresNetworkDAO extends NdexDBDAO implements NetworkDAO {
 	}
 
 	
+	/**
+	 * The v2 delete: a soft delete that does NOT go to the trash bin. The row stays as a tombstone,
+	 * the caller removes the network's files, and nothing can bring it back.
+	 *
+	 * <p>The row is detached from its folder ({@code parent = NULL}) for that reason. It ends up in the
+	 * same state as a network trashed along with a folder — deleted, but not a trash root — and that
+	 * state is recognised by walking down from a trashed folder. Left in place, restoring the folder
+	 * would bring this network back to life with no files behind it.</p>
+	 */
 	public void deleteNetwork(UUID networkId, UUID userId) throws SQLException, NdexException {
-		String sqlStr = "update network set is_deleted=true,"
+		String sqlStr = "update network set is_deleted=true, parent = NULL,"
 				+ " modification_time = localtimestamp where \"UUID\" = ? and owneruuid = ? and is_deleted=false and isLocked = false and readonly=false";
 		try (PreparedStatement pst = db.prepareStatement(sqlStr)) {
 			pst.setObject(1, networkId);
@@ -2434,7 +2443,9 @@ public class PostgresNetworkDAO extends NdexDBDAO implements NetworkDAO {
 	
 	public void deleteNetworkLogical(UUID networkId, UUID userId) throws SQLException, NdexException {
 		Timestamp t = new Timestamp(System.currentTimeMillis());
-        String markNetworksSql = "UPDATE network SET modification_time = ?, is_deleted = true, show_in_trash = true WHERE \"UUID\" = ?";
+		// trashed_at, not modification_time, records when: trashing a network does not change its
+		// content, and a restored network must still say when it was last modified.
+        String markNetworksSql = "UPDATE network SET is_deleted = true, show_in_trash = true, trashed_at = ? WHERE \"UUID\" = ?";
             try (PreparedStatement pst = db.prepareStatement(markNetworksSql)) {
                 pst.setTimestamp(1, t);
                 pst.setObject(2, networkId);
@@ -2443,11 +2454,15 @@ public class PostgresNetworkDAO extends NdexDBDAO implements NetworkDAO {
 	}
 
 	public void deleteNetworkPermanently(UUID networkId, UUID userId) throws SQLException, NdexException {
-		// First delete network memberships
-		String deleteNetMembership = "DELETE FROM user_network_membership WHERE network_id=?";
-		try (PreparedStatement pst = db.prepareStatement(deleteNetMembership)) {
-			pst.setObject(1, networkId);
-			pst.executeUpdate();
+		// First delete the rows that reference the network: memberships, and its place in any
+		// Cytoscape Web workspace (a foreign key the delete below would otherwise fail on).
+		for (String dependents : new String[] {
+				"DELETE FROM user_network_membership WHERE network_id=?",
+				"DELETE FROM cyweb_workspace_network WHERE network_id=?" }) {
+			try (PreparedStatement pst = db.prepareStatement(dependents)) {
+				pst.setObject(1, networkId);
+				pst.executeUpdate();
+			}
 		}
 		
 		// Then delete the network

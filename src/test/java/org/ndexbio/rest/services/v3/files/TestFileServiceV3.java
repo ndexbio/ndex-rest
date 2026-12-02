@@ -14,6 +14,7 @@ import java.util.HashMap;
 import org.easymock.EasyMock;
 import org.ndexbio.common.models.dao.postgresql.UserDAO;
 import org.ndexbio.model.exceptions.NdexException;
+import org.ndexbio.model.exceptions.ObjectNotFoundException;
 import org.ndexbio.model.object.network.VisibilityType;
 import org.ndexbio.rest.Configuration;
 import org.ndexbio.rest.TestConfigHelper;
@@ -32,6 +33,8 @@ import org.jboss.resteasy.spi.Dispatcher;
 import org.ndexbio.common.models.dao.DAOFactory;
 import org.ndexbio.common.models.dao.DeletedFileIds;
 import org.ndexbio.common.models.dao.FileDAO;
+import org.ndexbio.common.models.dao.PurgeResult;
+import org.ndexbio.common.models.dao.RestoredFile;
 import org.ndexbio.common.models.dao.TrashDAO;
 import org.ndexbio.common.models.dao.FolderDAO;
 import org.ndexbio.model.errorcodes.NDExError;
@@ -41,6 +44,8 @@ import org.ndexbio.model.object.FileType;
 import org.ndexbio.model.object.TrashRestoreRequest;
 import org.ndexbio.model.object.User;
 import org.ndexbio.rest.exceptions.mappers.BadRequestExceptionMapper;
+import org.ndexbio.rest.exceptions.mappers.DefaultExceptionMapper;
+import org.ndexbio.rest.exceptions.mappers.ObjectNotFoundExceptionMapper;
 import org.ndexbio.rest.exceptions.mappers.UnauthorizedOperationExceptionMapper;
 import jakarta.ws.rs.core.MediaType;
 import org.ndexbio.model.object.CopyRequest;
@@ -58,6 +63,9 @@ import org.ndexbio.model.object.NdexObjectUpdateStatus;
  */
 public class TestFileServiceV3 {
 	
+    /** What the service asked to have indexed, as "id|ownerId|ownerName|visibility|type". */
+    private static final List<String> indexed = new ArrayList<>();
+
     private Dispatcher dispatcher;
 	private HttpServletRequest mockHttpServletRequest;
 	private MockHttpResponse response;
@@ -275,10 +283,15 @@ public class TestFileServiceV3 {
 
 	    // Use anyObject matcher to avoid object identity issues
 	    TrashDAO mockTrashDAO = createMock(TrashDAO.class);
-		NetworkDAO mockNetworkDAO = createMock(NetworkDAO.class);
 
-		mockTrashDAO.restoreTrashedItems(EasyMock.eq(userID), EasyMock.anyObject(TrashRestoreRequest.class));
-	    EasyMock.expectLastCall().once();
+	    // The DAO reports everything it brought back — here the network that was named plus a shortcut
+	    // that had gone to the trash with a folder and belongs to someone else.
+	    UUID memberID = UUID.randomUUID();
+	    UUID memberOwner = UUID.randomUUID();
+	    expect(mockTrashDAO.restoreTrashedItems(EasyMock.eq(userID), EasyMock.anyObject(TrashRestoreRequest.class)))
+	        .andReturn(List.of(
+	            new RestoredFile(fileID, FileType.NETWORK, userID, "alice", VisibilityType.PRIVATE),
+	            new RestoredFile(memberID, FileType.SHORTCUT, memberOwner, "bob", VisibilityType.PUBLIC)));
 	    mockTrashDAO.commit();
 	    EasyMock.expectLastCall().once();
 
@@ -287,14 +300,8 @@ public class TestFileServiceV3 {
 
 	    DAOFactory mockDAOFactory = createMock(DAOFactory.class);
 	    expect(mockDAOFactory.getTrashDAO()).andReturn(mockTrashDAO);
-		//expect(mockDAOFactory.getFolderDAO()).andReturn(mockFolderDAO);
-		//expect(mockDAOFactory.getShortcutDAO()).andReturn(mockShortcutDAO);
-		expect(mockDAOFactory.getNetworkDAO()).andReturn(mockNetworkDAO);
-		expect(mockNetworkDAO.getNetworkVisibility(fileID)).andReturn(VisibilityType.PRIVATE).anyTimes();
-		mockNetworkDAO.close();
-		EasyMock.expectLastCall().anyTimes();
 
-		replay(mockDAOFactory, mockNetworkDAO, mockTrashDAO);
+		replay(mockDAOFactory, mockTrashDAO);
 
 	    Configuration.getInstance().setDAOFactory(mockDAOFactory);
 
@@ -302,9 +309,57 @@ public class TestFileServiceV3 {
 	            .content(json)
 	            .contentType(MediaType.APPLICATION_JSON);
 
+	    indexed.clear();
 	    dispatcher.invoke(request, response);
 		//System.out.println("Response body: " + new String(response.getOutput()));
 	    assertEquals(Status.NO_CONTENT.getStatusCode(), response.getStatus());
+	    verify(mockTrashDAO);
+
+	    // Every restored file is re-indexed, each as its own owner — not only the id the request named,
+	    // and not as the caller.
+	    assertEquals(List.of(
+	            fileID + "|" + userID + "|alice|PRIVATE|NETWORK",
+	            memberID + "|" + memberOwner + "|bob|PUBLIC|SHORTCUT"), indexed);
+	}
+
+	/**
+	 * An id that is not in the caller's trash — someone else's, a live item, a member of a trashed
+	 * folder — is a 404, and nothing is committed or indexed.
+	 */
+	@Test
+	public void testRestoreItemsFromTrashRejectsIdsNotInCallersTrash() throws Exception {
+	    UUID userID = UUID.randomUUID();
+	    User fakeUser = new User();
+	    fakeUser.setExternalId(userID);
+
+	    expect(mockHttpServletRequest.getAttribute("User")).andReturn(fakeUser).anyTimes();
+	    replay(mockHttpServletRequest);
+
+	    TrashRestoreRequest requestPayload = new TrashRestoreRequest();
+	    requestPayload.setNetworks(List.of(UUID.randomUUID()));
+	    byte[] json = new ObjectMapper().writeValueAsBytes(requestPayload);
+
+	    // Strict mock: commit() is not expected, so calling it would fail the test.
+	    TrashDAO mockTrashDAO = createMock(TrashDAO.class);
+	    expect(mockTrashDAO.restoreTrashedItems(EasyMock.eq(userID), EasyMock.anyObject(TrashRestoreRequest.class)))
+	        .andThrow(new ObjectNotFoundException("Not found in your trash"));
+	    mockTrashDAO.close();
+	    EasyMock.expectLastCall().once();
+
+	    DAOFactory mockDAOFactory = createMock(DAOFactory.class);
+	    expect(mockDAOFactory.getTrashDAO()).andReturn(mockTrashDAO);
+	    replay(mockDAOFactory, mockTrashDAO);
+	    Configuration.getInstance().setDAOFactory(mockDAOFactory);
+	    dispatcher.getProviderFactory().registerProvider(ObjectNotFoundExceptionMapper.class);
+	    dispatcher.getProviderFactory().registerProvider(DefaultExceptionMapper.class);
+
+	    indexed.clear();
+	    dispatcher.invoke(MockHttpRequest.post("/v3/files/trash/restore")
+	            .content(json).contentType(MediaType.APPLICATION_JSON), response);
+
+	    assertEquals(Status.NOT_FOUND.getStatusCode(), response.getStatus());
+	    verify(mockTrashDAO);
+	    assertTrue("nothing may be indexed for a rejected restore", indexed.isEmpty());
 	}
 
 	@Test
@@ -335,7 +390,9 @@ public class TestFileServiceV3 {
 	    
 	    // Mock DAO to return null for item type (indicating item not found)
 	    TrashDAO mockTrashDAO = createMock(TrashDAO.class);
-	    expect(mockTrashDAO.getTrashedItemType(itemId)).andReturn(null);
+	    // The lookup is scoped to the caller: an item in someone else's trash resolves to nothing here,
+	    // exactly like one that does not exist.
+	    expect(mockTrashDAO.getTrashRootType(itemId, userID)).andReturn(null);
 	    mockTrashDAO.close();
 	    EasyMock.expectLastCall();
 	    replay(mockTrashDAO);
@@ -345,6 +402,12 @@ public class TestFileServiceV3 {
 	    replay(mockDAOFactory);
 
 	    Configuration.getInstance().setDAOFactory(mockDAOFactory);
+
+	    // Register the mappers the application runs with, the catch-all included. Without it the
+	    // dispatcher answers 404 for any jakarta NotFoundException by itself, which is how this path
+	    // passed here while returning 500 in a deployed server.
+	    dispatcher.getProviderFactory().registerProvider(ObjectNotFoundExceptionMapper.class);
+	    dispatcher.getProviderFactory().registerProvider(DefaultExceptionMapper.class);
 
 	    MockHttpRequest request = MockHttpRequest.delete("/v3/files/trash/" + itemId);
 	    dispatcher.invoke(request, response);
@@ -365,11 +428,11 @@ public class TestFileServiceV3 {
 	    
 	    // Mock DAO to return a valid item type and handle deletion
 	    TrashDAO mockTrashDAO = createMock(TrashDAO.class);
-	    expect(mockTrashDAO.getTrashedItemType(itemId)).andReturn(FileType.NETWORK);
+	    expect(mockTrashDAO.getTrashRootType(itemId, userID)).andReturn(FileType.NETWORK);
 	    // Returns the ids purged so the caller can clear their Solr docs. Empty here, so no index task is
 	    // enqueued — a real purge of this network would report it and have its doc deleted.
-	    expect(mockTrashDAO.permanentlyDeleteTrashedItem(itemId, FileType.NETWORK))
-	        .andReturn(DeletedFileIds.empty());
+	    expect(mockTrashDAO.permanentlyDeleteTrashedItem(itemId, FileType.NETWORK, userID))
+	        .andReturn(PurgeResult.empty());
 	    mockTrashDAO.commit();
 	    EasyMock.expectLastCall().once();
 	    mockTrashDAO.close();
@@ -416,7 +479,7 @@ public class TestFileServiceV3 {
 	    TrashDAO mockTrashDAO = createMock(TrashDAO.class);
 	    // Returns the ids purged so the caller can clear their Solr docs; nothing was in the trash here,
 	    // so no index task is enqueued.
-	    expect(mockTrashDAO.permanentlyDeleteAllTrashedItemsOfUser(userID)).andReturn(DeletedFileIds.empty());
+	    expect(mockTrashDAO.permanentlyDeleteAllTrashedItemsOfUser(userID)).andReturn(PurgeResult.empty());
 	    mockTrashDAO.commit();
 	    EasyMock.expectLastCall().once();
 	    mockTrashDAO.close();
@@ -1106,7 +1169,8 @@ public class TestFileServiceV3 {
 		@Override
 		protected void createFileIndex(UUID fileId, UUID userId, String username, VisibilityType visibility,
 									   FileType fileType, boolean createOnly, boolean ignoreCxFiles) {
-			// no-op for testing
+			// no indexing in tests; record what was asked for so a test can assert on it
+			indexed.add(fileId + "|" + userId + "|" + username + "|" + visibility + "|" + fileType);
 		}
 		@Override
 		protected void deleteFileIndex(UUID folderUUID) throws SQLException, NdexException, IOException {

@@ -23,6 +23,7 @@ import org.ndexbio.common.models.dao.AccessKeyResolver;
 import org.ndexbio.common.models.dao.DeletedFileIds;
 import org.ndexbio.common.models.dao.FilePermissionResolver;
 import org.ndexbio.common.models.dao.FolderDAO;
+import org.ndexbio.model.exceptions.ForbiddenOperationException;
 import org.ndexbio.model.exceptions.NdexException;
 import org.ndexbio.model.exceptions.ObjectNotFoundException;
 import org.ndexbio.model.exceptions.UnauthorizedOperationException;
@@ -257,7 +258,10 @@ public class PostgresFolderDAO extends NdexDBDAO implements FolderDAO {
 	 */
 	private List<UUID> selectChildIdsIn(String table, List<UUID> folderTree) throws SQLException {
 	    List<UUID> ids = new ArrayList<>();
-	    String sql = "SELECT \"UUID\" FROM " + table + " WHERE parent IN (" + placeholdersFor(folderTree) + ")";
+	    // Live rows only. A child that is already in the trash was put there on its own and is not
+	    // part of this delete: it must not be reported as affected, re-stamped, or removed with it.
+	    String sql = "SELECT \"UUID\" FROM " + table + " WHERE parent IN (" + placeholdersFor(folderTree)
+	            + ") AND is_deleted = false";
 	    try (PreparedStatement pst = db.prepareStatement(sql)) {
 	        bindIds(pst, 1, folderTree);
 	        try (ResultSet rs = pst.executeQuery()) {
@@ -269,8 +273,54 @@ public class PostgresFolderDAO extends NdexDBDAO implements FolderDAO {
 	    return ids;
 	}
 
+	/**
+	 * Refuses a forced delete that would take other people's networks with it.
+	 *
+	 * <p>Everywhere else only a network's owner can delete it; a forced folder delete was the one way
+	 * around that, letting a folder's owner trash — and then purge — networks that collaborators had
+	 * put in it. Shortcuts and subfolders are deliberately not counted: a shortcut is a pointer, not
+	 * data, and a subfolder holds nothing of its own, so sweeping them destroys no one's network.
+	 * Networks that are already in the trash are not counted either, because this delete does not
+	 * touch them.</p>
+	 */
+	private void rejectIfTreeHoldsNetworksOfOtherOwners(UUID folderId, List<UUID> folderTree)
+	        throws SQLException, ForbiddenOperationException {
+	    String sql = "SELECT 1 FROM network n WHERE n.parent IN (" + placeholdersFor(folderTree) + ")"
+	            + " AND n.is_deleted = false"
+	            + " AND n.owneruuid <> (SELECT owneruuid FROM folder WHERE \"UUID\" = ?) LIMIT 1";
+	    try (PreparedStatement pst = db.prepareStatement(sql)) {
+	        int next = bindIds(pst, 1, folderTree);
+	        pst.setObject(next, folderId);
+	        try (ResultSet rs = pst.executeQuery()) {
+	            if (rs.next()) {
+	                throw new ForbiddenOperationException(
+	                        "This folder contains networks owned by other users. Their owners must move "
+	                        + "or delete them before the folder can be deleted.");
+	            }
+	        }
+	    }
+	}
+
+	/**
+	 * Moves everything already in the trash out of {@code folderTree}, to its owner's home, where it
+	 * stays trashed. Called before folders are physically removed: a separately trashed subfolder or
+	 * shortcut would otherwise block the delete on its parent foreign key, and a separately trashed
+	 * network would be left pointing at a folder that no longer exists.
+	 */
+	private void detachTrashedChildren(List<UUID> folderTree) throws SQLException {
+	    for (String table : new String[] { "folder", "network", "shortcut" }) {
+	        String sql = "UPDATE " + table + " SET parent = NULL WHERE parent IN ("
+	                + placeholdersFor(folderTree) + ") AND is_deleted = true";
+	        try (PreparedStatement pst = db.prepareStatement(sql)) {
+	            bindIds(pst, 1, folderTree);
+	            pst.executeUpdate();
+	        }
+	    }
+	}
+
 	@Override
-	public DeletedFileIds deleteFolder(UUID folderId, boolean force, boolean permanent) throws SQLException {
+	public DeletedFileIds deleteFolder(UUID folderId, boolean force, boolean permanent)
+	        throws SQLException, NdexException {
 	    Timestamp t = new Timestamp(System.currentTimeMillis());
 
 	    if (!force) {
@@ -281,103 +331,105 @@ public class PostgresFolderDAO extends NdexDBDAO implements FolderDAO {
 	        }
 	    }
 
-	    // The folder tree this delete covers: the named folder, plus every descendant folder at any
-	    // depth when forcing. Resolve the affected network/shortcut ids up front, while the rows are
-	    // still addressable, and return them so the caller can clear their Solr docs — the index lives
-	    // outside this transaction and is not cleaned up by the statements below.
+	    // The folder tree this delete covers: the named folder, plus every live descendant folder at
+	    // any depth when forcing. Resolve the affected network/shortcut ids up front, while the rows
+	    // are still addressable, and return them so the caller can clear their Solr docs — the index
+	    // lives outside this transaction and is not cleaned up by the statements below.
 	    List<UUID> folderTree = new ArrayList<>();
 	    folderTree.add(folderId);
 	    if (force) {
 	        folderTree.addAll(getDescendantFolders(folderId));
+	        rejectIfTreeHoldsNetworksOfOtherOwners(folderId, folderTree);
 	    }
 	    String placeholders = placeholdersFor(folderTree);
 	    List<UUID> networkIds = force ? selectChildIdsIn("network", folderTree) : List.of();
 	    List<UUID> shortcutIds = force ? selectChildIdsIn("shortcut", folderTree) : List.of();
 
 	    if (permanent) {
-	        if (force) {
-	            // Delete network permissions for all networks in the folder tree
-	            if (!networkIds.isEmpty()) {
-	                String deleteNetworkPermissionsSql = "DELETE FROM user_network_membership WHERE network_id IN (" + placeholdersFor(networkIds) + ")";
-	                try (PreparedStatement pst = db.prepareStatement(deleteNetworkPermissionsSql)) {
+	        // Whatever is already in the trash inside this tree was put there on its own and stays
+	        // there. This applies without force as well: a folder counts as empty when it has no live
+	        // children, but a trashed child can still point at it.
+	        detachTrashedChildren(folderTree);
+
+	        if (!networkIds.isEmpty()) {
+	            // Rows that reference the networks about to be removed.
+	            for (String dependents : new String[] {
+	                    "DELETE FROM user_network_membership WHERE network_id IN (",
+	                    "DELETE FROM cyweb_workspace_network WHERE network_id IN (" }) {
+	                try (PreparedStatement pst = db.prepareStatement(dependents + placeholdersFor(networkIds) + ")")) {
 	                    bindIds(pst, 1, networkIds);
 	                    pst.executeUpdate();
 	                }
 	            }
+	        }
 
-	            // Delete folder permissions for all folders in the tree
-	            String deleteFolderPermissionsSql = "DELETE FROM folder_permission WHERE folder_id IN (" + placeholders + ")";
-	            try (PreparedStatement pst = db.prepareStatement(deleteFolderPermissionsSql)) {
-	                bindIds(pst, 1, folderTree);
-	                pst.executeUpdate();
-	            }
+	        // Delete folder permissions for all folders in the tree
+	        String deleteFolderPermissionsSql = "DELETE FROM folder_permission WHERE folder_id IN (" + placeholders + ")";
+	        try (PreparedStatement pst = db.prepareStatement(deleteFolderPermissionsSql)) {
+	            bindIds(pst, 1, folderTree);
+	            pst.executeUpdate();
+	        }
 
-	            // Delete all networks in the folder tree
-	            String deleteNetworksSql = "DELETE FROM network WHERE parent IN (" + placeholders + ")";
+	        if (force) {
+	            // Delete all live networks in the folder tree
+	            String deleteNetworksSql = "DELETE FROM network WHERE parent IN (" + placeholders + ") AND is_deleted = false";
 	            try (PreparedStatement pst = db.prepareStatement(deleteNetworksSql)) {
 	                bindIds(pst, 1, folderTree);
 	                pst.executeUpdate();
 	            }
 
-	            // Delete all shortcuts in the folder tree
-	            String deleteShortcutsSql = "DELETE FROM shortcut WHERE parent IN (" + placeholders + ")";
+	            // Delete all live shortcuts in the folder tree
+	            String deleteShortcutsSql = "DELETE FROM shortcut WHERE parent IN (" + placeholders + ") AND is_deleted = false";
 	            try (PreparedStatement pst = db.prepareStatement(deleteShortcutsSql)) {
 	                bindIds(pst, 1, folderTree);
 	                pst.executeUpdate();
 	            }
+	        }
 
-	            // Delete the folder and all subfolders
-	            String deleteSubfoldersSql = "DELETE FROM folder WHERE \"UUID\" IN (" + placeholders + ")";
-	            try (PreparedStatement pst = db.prepareStatement(deleteSubfoldersSql)) {
-	                bindIds(pst, 1, folderTree);
-	                pst.executeUpdate();
-	            }
-	        } else {
-	            // Delete folder permissions for just this folder
-	            String deleteFolderPermissionsSql = "DELETE FROM folder_permission WHERE folder_id = ?";
-	            try (PreparedStatement pst = db.prepareStatement(deleteFolderPermissionsSql)) {
-	                pst.setObject(1, folderId);
-	                pst.executeUpdate();
-	            }
-
-	            // Just delete the folder itself
-	            String deleteFolderSql = "DELETE FROM folder WHERE \"UUID\"=?";
-	            try (PreparedStatement pst = db.prepareStatement(deleteFolderSql)) {
-	                pst.setObject(1, folderId);
-	                pst.executeUpdate();
-	            }
+	        // Delete the folder and, when forcing, all its subfolders — in one statement, so the
+	        // parent links between them are checked only once they are all gone.
+	        String deleteFoldersSql = "DELETE FROM folder WHERE \"UUID\" IN (" + placeholders + ")";
+	        try (PreparedStatement pst = db.prepareStatement(deleteFoldersSql)) {
+	            bindIds(pst, 1, folderTree);
+	            pst.executeUpdate();
 	        }
 	    } else {
 	        if (force) {
+	            // Each statement claims only rows that are still live. A child already in the trash
+	            // was deleted on its own: it keeps its own place in the bin and its own timestamp, and
+	            // is left behind when this folder is restored.
+	            //
+	            // Members get no timestamp at all. They expire with the folder, whose trashed_at is the
+	            // only one retention reads, and their modification_time is left as it is so that it
+	            // still says when their content last changed once the folder is restored.
+
 	            // Mark all networks as deleted
-	            String markNetworksSql = "UPDATE network SET modification_time = ?, is_deleted = true " +
-	                "WHERE parent IN (" + placeholders + ")";
+	            String markNetworksSql = "UPDATE network SET is_deleted = true " +
+	                "WHERE parent IN (" + placeholders + ") AND is_deleted = false";
 	            try (PreparedStatement pst = db.prepareStatement(markNetworksSql)) {
-	                pst.setTimestamp(1, t);
-	                bindIds(pst, 2, folderTree);
+	                bindIds(pst, 1, folderTree);
 	                pst.executeUpdate();
 	            }
 
 	            // Mark all shortcuts as deleted
-	            String markShortcutsSql = "UPDATE shortcut SET modification_time = ?, is_deleted = true " +
-	            	"WHERE parent IN (" + placeholders + ")";
+	            String markShortcutsSql = "UPDATE shortcut SET is_deleted = true " +
+	                "WHERE parent IN (" + placeholders + ") AND is_deleted = false";
 	            try (PreparedStatement pst = db.prepareStatement(markShortcutsSql)) {
-	                pst.setTimestamp(1, t);
-	                bindIds(pst, 2, folderTree);
+	                bindIds(pst, 1, folderTree);
 	                pst.executeUpdate();
 	            }
 
 	            // Mark all child folders as deleted
-	            String markFoldersSql = "UPDATE folder SET modification_time = ?, is_deleted = true " +
-	            	"WHERE parent IN (" + placeholders + ")";
+	            String markFoldersSql = "UPDATE folder SET is_deleted = true " +
+	                "WHERE parent IN (" + placeholders + ") AND is_deleted = false";
 	            try (PreparedStatement pst = db.prepareStatement(markFoldersSql)) {
-	                pst.setTimestamp(1, t);
-	                bindIds(pst, 2, folderTree);
+	                bindIds(pst, 1, folderTree);
 	                pst.executeUpdate();
 	            }
 	        }
-            // Mark the folder as deleted and show in Trash
-            String sqlStr = "UPDATE folder SET modification_time = ?, is_deleted = true, show_in_trash = true WHERE \"UUID\"=?";
+            // Mark the folder as deleted and show in Trash. trashed_at, not modification_time,
+            // records when: trashing a folder does not change its content.
+            String sqlStr = "UPDATE folder SET is_deleted = true, show_in_trash = true, trashed_at = ? WHERE \"UUID\"=?";
             try (PreparedStatement pst = db.prepareStatement(sqlStr)) {
                 pst.setTimestamp(1, t);
                 pst.setObject(2, folderId);

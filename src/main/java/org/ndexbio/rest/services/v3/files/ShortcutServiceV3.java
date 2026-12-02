@@ -159,7 +159,9 @@ public class ShortcutServiceV3 extends NdexService {
                           
                           Query Parameters:
                           - permanent: If true, permanently deletes the shortcut from the database. 
-                            If false (default), performs a logical delete (sets is_deleted flag).
+                            If false (default), moves the shortcut to the owner's trash. It is listed by
+                            GET /v3/files/trash and can be restored with POST /v3/files/trash/restore until
+                            the server's trash retention period ends (30 days by default).
                           
                           Response:
                           - 204 No Content: Success

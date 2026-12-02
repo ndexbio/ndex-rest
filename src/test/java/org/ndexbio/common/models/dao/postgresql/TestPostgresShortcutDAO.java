@@ -129,4 +129,23 @@ public class TestPostgresShortcutDAO {
         assertFalse(dao.isReadable(SHORTCUT, null));
         verify(resolver);
     }
+
+    /**
+     * Moving a shortcut to the trash is not a modification: when it was trashed goes in trashed_at and
+     * modification_time is left as it was.
+     */
+    @Test
+    public void testSoftDeleteRecordsTheTrashTimeAndLeavesModificationTimeAlone() throws Exception {
+        FakeJdbc jdbc = new FakeJdbc();
+
+        new PostgresShortcutDAO(jdbc.connection()).deleteShortcut(SHORTCUT, false);
+
+        assertTrue(jdbc.issued().size() == 1);
+        FakeJdbc.Issued delete = jdbc.issued().get(0);
+        assertTrue(delete.sql(), delete.contains(
+                "UPDATE shortcut SET is_deleted = true, show_in_trash = true, trashed_at = ? WHERE \"UUID\"=?"));
+        assertFalse(delete.sql(), delete.contains("modification_time"));
+        assertTrue(delete.binds().get(1) instanceof java.sql.Timestamp);
+        assertTrue(SHORTCUT.equals(delete.binds().get(2)));
+    }
 }
