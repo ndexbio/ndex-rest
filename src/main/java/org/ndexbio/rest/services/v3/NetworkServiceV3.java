@@ -46,7 +46,6 @@ import org.apache.commons.io.FileUtils;
 import org.apache.solr.client.solrj.SolrServerException;
 import org.jboss.resteasy.plugins.providers.multipart.InputPart;
 import org.jboss.resteasy.plugins.providers.multipart.MultipartFormDataInput;
-import org.ndexbio.common.models.dao.FolderDAO;
 import org.ndexbio.common.models.dao.NetworkDAO;
 import org.ndexbio.common.models.dao.postgresql.UserDAO;
 import org.ndexbio.common.persistence.CX2NetworkLoader;
@@ -61,6 +60,7 @@ import org.ndexbio.cx2.aspect.element.core.DeclarationEntry;
 import org.ndexbio.cx2.io.CX2AspectWriter;
 import org.ndexbio.model.exceptions.BadRequestException;
 import org.ndexbio.model.exceptions.NdexException;
+import org.ndexbio.model.object.User;
 import org.ndexbio.model.object.FileType;
 import org.ndexbio.model.exceptions.ObjectNotFoundException;
 import org.ndexbio.model.exceptions.UnauthorizedOperationException;
@@ -69,10 +69,10 @@ import org.ndexbio.model.object.network.NetworkSummaryV3;
 import org.ndexbio.model.object.network.NetworkSummary;
 import org.ndexbio.model.object.network.NetworkSummaryFormat;
 import org.ndexbio.model.object.network.VisibilityType;
-import org.ndexbio.model.object.Permissions;
 import org.ndexbio.rest.Configuration;
 import org.ndexbio.rest.filters.BasicAuthenticationFilter;
 import org.ndexbio.rest.services.NdexService;
+import org.ndexbio.rest.services.v3.files.FolderWriteGuard;
 import org.ndexbio.task.CX2NetworkLoadingTask;
 import org.ndexbio.task.NdexServerQueue;
 import org.ndexbio.task.SolrTaskDeleteFile;
@@ -416,7 +416,7 @@ public class NetworkServiceV3  extends NdexService {
 	   public Response createNetworkJson( 
 			   @Parameter(description="Can be set to **PUBLIC** (visible to all) or **PRIVATE** (visibile to only user and is default if not set)", example="PUBLIC") @QueryParam("visibility") String visibilityStr,
 			   @Parameter(description="Additional fields to index on network. **DO NOT USE, NOT IMPLEMENTED YET**") @QueryParam("indexedfields") String fieldListStr, // comma separated list
-			   @Parameter(description="UUID of the parent folder. If provided, the network will be created in this folder.") @QueryParam("folderId") String folderIdStr
+			   @Parameter(description="UUID of the parent folder. If provided, the network will be created in this folder. You must own the folder or hold WRITE on it, granted on the folder itself or inherited from a folder above it; otherwise the request is refused with 401. A folder that does not exist or is in the trash is refused the same way, including one moved to the trash while the upload is running; a refused upload stores nothing.") @QueryParam("folderId") String folderIdStr
 			   ) throws Exception
 	   {
 	   
@@ -455,9 +455,8 @@ public class NetworkServiceV3  extends NdexService {
 	    * Rejects placement into a folder the caller may not write to.
 	    *
 	    * <p>Previously {@code ?folderId=} was applied with no authorization at all, so a network could be
-	    * planted in any folder by UUID — including a stranger's. Ownership or effective WRITE is now
-	    * required, matching {@code POST /v3/files/folders}. "Effective" is the operative word: a user
-	    * whose write access is inherited from an ancestor folder must be allowed through.</p>
+	    * planted in any folder by UUID — including a stranger's. The rule is the one every route that
+	    * puts an item into a folder applies: see {@link FolderWriteGuard}.</p>
 	    *
 	    * <p>Called before the network is created so an unauthorized request leaves nothing behind.</p>
 	    *
@@ -474,15 +473,44 @@ public class NetworkServiceV3  extends NdexService {
 			   throw new BadRequestException("Invalid folderId: " + folderIdStr);
 		   }
 
-		   UUID userId = getLoggedInUserId();
-		   try (FolderDAO folderDao = Configuration.getInstance().getDAOFactory().getFolderDAO()) {
-			   if (!folderDao.isFolderOwner(folderId, userId)
-					   && Permissions.WRITE != folderDao.getEffectivePermission(folderId, userId)) {
-				   throw new UnauthorizedOperationException(
-						   "User doesn't have write access to the target folder.");
-			   }
-		   }
+		   FolderWriteGuard.requireWritable(folderId, getLoggedInUserId());
 		   return folderId;
+	   }
+
+	   /**
+	    * Creates the database entry for an uploaded CX2 network whose file is already stored, and
+	    * puts it in {@code folderId}, in one transaction.
+	    *
+	    * <p>The folder was authorized before the upload was stored
+	    * ({@link #resolveWritableTargetFolder}), and storing takes long enough for the folder to have
+	    * been moved to the trash, or the caller's access to it withdrawn, since. So the answer is
+	    * established again here and the folder is locked until the commit. That comes first because
+	    * inserting the network locks the owner's row through the storage trigger, and a forced
+	    * delete of the folder takes those two locks folder first.</p>
+	    *
+	    * <p>The entry and its folder used to be two commits, so a network could be left at the top
+	    * level of the account when the second failed.</p>
+	    *
+	    * @param folderId the folder to create the network in, or null for the top level
+	    * @throws UnauthorizedOperationException if the folder can no longer be written to. Nothing is
+	    *         created and the stored upload is removed.
+	    */
+	   private NdexObjectUpdateStatus createNetworkEntryInFolder(UUID uuid, long fileSize, UUID folderId)
+			   throws Exception {
+		   User user = getLoggedInUser();
+		   try (NetworkDAO dao = Configuration.getInstance().getDAOFactory().getNetworkDAO()) {
+			   if (!dao.lockFolderIfWritable(folderId, user.getExternalId())) {
+				   FileUtils.deleteQuietly(new File(Configuration.getInstance().getNdexRoot() + "/data/" + uuid));
+				   throw FolderWriteGuard.denied();
+			   }
+			   NdexObjectUpdateStatus status = dao.CreateEmptyNetworkEntry(uuid, user.getExternalId(),
+					   user.getUserName(), fileSize, null, CX2NetworkLoader.cx2Format);
+			   if (folderId != null) {
+				   dao.setNetworkFolder(uuid, folderId);
+			   }
+			   dao.commit();
+			   return status;
+		   }
 	   }
 
 	   private Response processRawCX2Network(VisibilityType visibility, Set<String> extraIndexOnNodes, UUID uuid, UUID folderId)
@@ -498,20 +526,7 @@ public class NetworkServiceV3  extends NdexService {
 		   long fileSize = new File(cxFileName).length();
 
 		   // create entry in db. 
-		   NdexObjectUpdateStatus status;
-	       try (NetworkDAO dao = Configuration.getInstance().getDAOFactory().getNetworkDAO()) {
-	    	   status = 
-	    			   dao.CreateEmptyNetworkEntry(uuid, getLoggedInUser().getExternalId(), getLoggedInUser().getUserName(), fileSize,null, CX2NetworkLoader.cx2Format);
-       
-			   dao.commit();
-	       }
-	       
-		   if (folderId != null) {
-				try (NetworkDAO networkDao = Configuration.getInstance().getDAOFactory().getNetworkDAO()) {
-					networkDao.setNetworkFolder(uuid, folderId);
-					networkDao.commit();
-				}
-		   }
+		   NdexObjectUpdateStatus status = createNetworkEntryInFolder(uuid, fileSize, folderId);
 	       
 	       NdexServerQueue.INSTANCE.addSystemTask(new CX2NetworkLoadingTask(uuid, false, visibility, extraIndexOnNodes));		   
 		   URI l = new URI (urlStr);
@@ -657,19 +672,7 @@ public class NetworkServiceV3  extends NdexService {
 				+ "/" + CX2NetworkLoader.cx2NetworkFileName;
 		long fileSize = new File(cxFileName).length();
 
-		NdexObjectUpdateStatus status;
-		try (NetworkDAO dao = Configuration.getInstance().getDAOFactory().getNetworkDAO()) {
-			status = dao.CreateEmptyNetworkEntry(uuid, getLoggedInUser().getExternalId(),
-					getLoggedInUser().getUserName(), fileSize, null, CX2NetworkLoader.cx2Format);
-			dao.commit();
-		}
-
-		if (targetFolderId != null) {
-			try (NetworkDAO networkDao = Configuration.getInstance().getDAOFactory().getNetworkDAO()) {
-				networkDao.setNetworkFolder(uuid, targetFolderId);
-				networkDao.commit();
-			}
-		}
+		NdexObjectUpdateStatus status = createNetworkEntryInFolder(uuid, fileSize, targetFolderId);
 
 		NdexServerQueue.INSTANCE.addSystemTask(
 				new CX2NetworkLoadingTask(uuid, false, visibility, extraIndexOnNodes));

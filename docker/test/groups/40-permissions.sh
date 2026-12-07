@@ -90,6 +90,12 @@ p_listed() { # auth(or empty) uuid -> yes|no
   if grep -q "$2" <<<"${body}"; then echo yes; else echo no; fi
 }
 p_expect() { # label actual expected
+  # Exactly three arguments, or the comparison below is not the one the caller wrote. bash 3.2, the
+  # /bin/bash on macOS, brace-expands a JSON body that holds a comma when it is written inside
+  # "$(...)" as an argument: the request is sent once per piece with a broken body, and the status
+  # codes arrive here as $2 and $3, so the two compare equal whatever the server did. Capture the
+  # status in a variable first (p_status, or CODE=$(...)) and pass the variable.
+  [[ $# -eq 3 ]] || api_fail "#165: $1 — p_expect was given $# arguments, not 3; see the note in p_expect"
   [[ "$2" == "$3" ]] || api_fail "#165: $1 — got '$2', expected '$3'"
   api_pass "$1 = $3"
 }
@@ -153,10 +159,10 @@ p_expect "READ grantee CANNOT place a network into the shared folder" \
 p_expect "no-grant user CANNOT place a network into a stranger's folder" \
   "$(curl -s -o /dev/null -w '%{http_code}' -X POST -u "${D_AUTH}" -H 'Content-Type: application/json' \
      --data-binary "@${FIXTURES_DIR}/C. burnetii Network.cx2" "${BASE_URL}/v3/networks?folderId=${P_FOLDER}")" 401
-p_expect "no-grant user CANNOT move networks into a stranger's folder" \
-  "$(curl -s -o /dev/null -w '%{http_code}' -X POST -u "${D_AUTH}" -H 'Content-Type: application/json' \
+P_CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST -u "${D_AUTH}" -H 'Content-Type: application/json' \
      -d "{\"targetFolder\":\"${P_FOLDER}\",\"networks\":[\"${V3_PUB_UUID}\"]}" \
-     "${BASE_URL}/v3/batch/networks/move")" 401
+     "${BASE_URL}/v3/batch/networks/move")
+p_expect "no-grant user CANNOT move networks into a stranger's folder" "${P_CODE}" 401
 
 # Anonymous placement, not just under-privileged placement. The folder is authorized before
 # the upload is stored, so assert the status AND that nothing was written — a 401 returned
@@ -165,18 +171,18 @@ P_NETS_BEFORE=$(psql_ndex "SELECT count(*) FROM core.network WHERE parent='${P_F
 p_expect "ANONYMOUS caller CANNOT place a network into a folder" \
   "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
      --data-binary "@${FIXTURES_DIR}/C. burnetii Network.cx2" "${BASE_URL}/v3/networks?folderId=${P_FOLDER}")" 401
-p_expect "ANONYMOUS caller CANNOT move networks into a folder" \
-  "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+P_CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
      -d "{\"targetFolder\":\"${P_FOLDER}\",\"networks\":[\"${V3_PUB_UUID}\"]}" \
-     "${BASE_URL}/v3/batch/networks/move")" 401
+     "${BASE_URL}/v3/batch/networks/move")
+p_expect "ANONYMOUS caller CANNOT move networks into a folder" "${P_CODE}" 401
 P_NETS_AFTER=$(psql_ndex "SELECT count(*) FROM core.network WHERE parent='${P_FOLDER}'")
 p_expect "the rejected anonymous placements created nothing" "${P_NETS_AFTER}" "${P_NETS_BEFORE}"
 
 # ── sharing input validation ──────────────────────────────────────────────────
-p_expect "granting an unsupported permission is rejected, not silently stored" \
-  "$(curl -s -o /dev/null -w '%{http_code}' -X POST -u "${A_AUTH}" -H 'Content-Type: application/json' \
+P_CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST -u "${A_AUTH}" -H 'Content-Type: application/json' \
      -d "{\"files\":{\"${P_FOLDER}\":\"FOLDER\"},\"members\":{\"${P_UID3}\":\"ADMIN\"}}" \
-     "${BASE_URL}/v3/files/sharing/members")" 400
+     "${BASE_URL}/v3/files/sharing/members")
+p_expect "granting an unsupported permission is rejected, not silently stored" "${P_CODE}" 400
 
 # Sibling rejections on the same services, which share the failure mode above: throwing the JAX-RS
 # BadRequestException instead of NDEx's own means the catch-all ExceptionMapper<Throwable> reports a
@@ -579,6 +585,356 @@ p_expect "after revoke it is gone from their search"   "$(p_search "${C_AUTH}" "
 p_expect "after revoke it is gone from shared-with-me" "$(p_shared "${C_AUTH}")" no
 p_expect "the owner still reaches it"                  "$(p_code "${A_AUTH}" GET "${BASE_URL}/v3/networks/${D_NET}")" 200
 
+# ── write access to the destination folder, on every route that fills one (#235) ──
+# Putting anything into a folder needs ownership of that folder or WRITE on it, and WRITE inherited
+# from a folder above it counts. The routes used to disagree: the shortcut routes checked nothing,
+# the folder routes read only the rows stored on the destination itself, and copying a network
+# accepted only the destination's owner.
+#
+# Everything is aimed at W_SUB, which has no permission rows of its own. The grants sit one level
+# up on W_ROOT, so the WRITE grantee's access to W_SUB is inherited: the case the folder routes and
+# the network copy used to refuse.
+w_uuid() { grep -oiE '"uuid"[[:space:]]*:[[:space:]]*"[0-9a-f-]{36}"' | grep -oiE '[0-9a-f-]{36}' | head -1 || true; }
+w_send() { # auth method url json -> http code
+  curl -s -o /dev/null -w '%{http_code}' -X "$2" -u "$1" -H 'Content-Type: application/json' -d "$4" "$3"
+}
+w_expect() { # label expected auth method url json
+  # The status is captured by assignment before it is asserted on; see the note in p_expect.
+  local code
+  code=$(w_send "$3" "$4" "$5" "$6")
+  p_expect "$1" "${code}" "$2"
+}
+w_make() { # auth url json -> uuid of what was created
+  curl -s -X POST -u "$1" -H 'Content-Type: application/json' -d "$3" "$2" | w_uuid
+}
+w_rows_in() { # folder uuid -> live folders + shortcuts + networks directly inside it
+  psql_ndex "SELECT (SELECT count(*) FROM core.folder WHERE parent='$1') + (SELECT count(*) FROM core.shortcut WHERE parent='$1') + (SELECT count(*) FROM core.network WHERE parent='$1')"
+}
+w_db_expect() { # label expected sql   (psql_ndex strips all whitespace from the answer)
+  local got
+  got=$(psql_ndex "$3")
+  p_expect "$1" "${got}" "$2"
+}
+
+W_ROOT=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/folders/" '{"name":"write-check-235"}')
+[[ -n "${W_ROOT}" ]] || api_fail "#235: could not create the shared folder"
+W_SUB=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/folders/" "{\"name\":\"write-check-235-sub\",\"parent\":\"${W_ROOT}\"}")
+[[ -n "${W_SUB}" ]] || api_fail "#235: could not create the subfolder"
+W_GRANT_HTTP=$(w_send "${A_AUTH}" POST "${BASE_URL}/v3/files/sharing/members" \
+  "{\"files\":{\"${W_ROOT}\":\"FOLDER\"},\"members\":{\"${P_UID2}\":\"WRITE\",\"${P_UID3}\":\"READ\"}}")
+[[ "${W_GRANT_HTTP}" =~ ^2 ]] || api_fail "#235: grant on the shared folder returned HTTP ${W_GRANT_HTTP}"
+
+# Each caller's own folder and shortcut, at their own top level, to be moved or copied. The
+# shortcuts point at a public network so that reading the target is never what decides the outcome.
+w_fixture() { # auth label -> sets W_OWN_FOLDER and W_OWN_SC
+  W_OWN_FOLDER=$(w_make "$1" "${BASE_URL}/v3/files/folders/" "{\"name\":\"w235-own-$2\"}")
+  W_OWN_SC=$(w_make "$1" "${BASE_URL}/v3/files/shortcuts/" \
+    "{\"name\":\"w235-own-sc-$2\",\"target\":\"${V3_PUB_UUID}\",\"targetType\":\"NETWORK\"}")
+  [[ -n "${W_OWN_FOLDER}" && -n "${W_OWN_SC}" ]] || api_fail "#235: could not create the $2 caller's own folder and shortcut"
+}
+# Runs all seven routes against W_SUB as one caller. Args: auth label created-code updated-code
+w_all_routes() {
+  local auth="$1" cls="$2" created="$3" updated="$4"
+  # The v2 route first. A network set is a folder and its id is the folder's id, so adding a member
+  # is creating a shortcut in that folder. The route skips a network the set already has a shortcut
+  # to, and the routes below add shortcuts to this same network.
+  w_expect "${cls}: add a network to the subfolder as a v2 network set" "${created}" \
+    "${auth}" POST "${BASE_URL}/v2/networkset/${W_SUB}/members" "[\"${V3_PUB_UUID}\"]"
+  w_expect "${cls}: create a folder in the subfolder" "${created}" \
+    "${auth}" POST "${BASE_URL}/v3/files/folders/" "{\"name\":\"w235-new\",\"parent\":\"${W_SUB}\"}"
+  w_expect "${cls}: move own folder into the subfolder" "${updated}" \
+    "${auth}" PUT "${BASE_URL}/v3/files/folders/${W_OWN_FOLDER}" "{\"parent\":\"${W_SUB}\"}"
+  w_expect "${cls}: create a shortcut in the subfolder" "${created}" \
+    "${auth}" POST "${BASE_URL}/v3/files/shortcuts/" \
+    "{\"name\":\"w235-new-sc\",\"parent\":\"${W_SUB}\",\"target\":\"${V3_PUB_UUID}\",\"targetType\":\"NETWORK\"}"
+  w_expect "${cls}: copy own shortcut into the subfolder" "${created}" \
+    "${auth}" POST "${BASE_URL}/v3/files/copy" \
+    "{\"fileId\":\"${W_OWN_SC}\",\"type\":\"SHORTCUT\",\"targetId\":\"${W_SUB}\"}"
+  w_expect "${cls}: move own shortcut into the subfolder" "${updated}" \
+    "${auth}" PUT "${BASE_URL}/v3/files/shortcuts/${W_OWN_SC}" "{\"parent\":\"${W_SUB}\"}"
+  w_expect "${cls}: copy a network into the subfolder" "${created}" \
+    "${auth}" POST "${BASE_URL}/v3/files/copy" \
+    "{\"fileId\":\"${V3_PUB_UUID}\",\"type\":\"NETWORK\",\"targetId\":\"${W_SUB}\"}"
+}
+
+# Refusals first, so the row count below can show that a 401 really wrote nothing.
+w_fixture "${C_AUTH}" read
+w_all_routes "${C_AUTH}" "READ grantee" 401 401
+w_fixture "${D_AUTH}" none
+w_all_routes "${D_AUTH}" "no-grant user" 401 401
+p_expect "the refused requests put nothing into the subfolder" "$(w_rows_in "${W_SUB}")" 0
+
+# A destination that does not exist, or is in the trash, is refused the same way. Before the check
+# the first of these reached the foreign key and answered 500, and the second was accepted.
+w_expect "a shortcut cannot be created in a folder that does not exist" 401 \
+  "${D_AUTH}" POST "${BASE_URL}/v3/files/shortcuts/" \
+  "{\"name\":\"w235-nowhere\",\"parent\":\"00000000-0000-0000-0000-000000000235\",\"target\":\"${V3_PUB_UUID}\",\"targetType\":\"NETWORK\"}"
+W_TRASHED=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/folders/" "{\"name\":\"write-check-235-trashed\",\"parent\":\"${W_ROOT}\"}")
+[[ -n "${W_TRASHED}" ]] || api_fail "#235: could not create the folder to trash"
+p_expect "owner trashes a folder" "$(p_code "${A_AUTH}" DELETE "${BASE_URL}/v3/files/folders/${W_TRASHED}")" 204
+w_expect "its owner cannot create a shortcut in a folder that is in the trash" 401 \
+  "${A_AUTH}" POST "${BASE_URL}/v3/files/shortcuts/" \
+  "{\"name\":\"w235-in-trash\",\"parent\":\"${W_TRASHED}\",\"target\":\"${V3_PUB_UUID}\",\"targetType\":\"NETWORK\"}"
+w_expect "its owner cannot add a network to it as a v2 network set either" 401 \
+  "${A_AUTH}" POST "${BASE_URL}/v2/networkset/${W_TRASHED}/members" "[\"${V3_PUB_UUID}\"]"
+p_expect "nothing was put into the trashed folder" "$(w_rows_in "${W_TRASHED}")" 0
+
+# The WRITE grantee, whose access to the subfolder is inherited, is let through on every route.
+w_fixture "${B_AUTH}" write
+w_all_routes "${B_AUTH}" "WRITE grantee, inherited" 201 204
+# 2 folders (created, moved) + 4 shortcuts (v2 member, created, copied, moved) + 1 network (copied)
+p_expect "all seven of the WRITE grantee's items are in the subfolder" "$(w_rows_in "${W_SUB}")" 7
+# The v2 route used to accept only the folder's owner. The grantee's member is their own shortcut.
+w_db_expect "all four shortcuts in the subfolder belong to the WRITE grantee" 4 \
+  "SELECT count(*) FROM core.shortcut WHERE parent='${W_SUB}' AND owneruuid='${P_UID2}' AND is_deleted=false"
+
+# ── what the rule must leave alone once the grant is gone (#235) ──
+# The check is on a destination. Items stay where they are when their owner loses WRITE on the
+# folder around them, and the owner must still be able to work on them there.
+w_transfer() { # label auth network-uuid new-owner-uuid
+  w_expect "$1" 204 "$2" POST "${BASE_URL}/v3/files/sharing/transfer" "{\"networks\":[\"$3\"],\"newOwner\":\"$4\"}"
+}
+
+# Two more networks of the WRITE grantee's in the subfolder, to be handed to the folder's owner:
+# one while the grantee can still write there, one after.
+W_NET_KEEP=$(w_make "${B_AUTH}" "${BASE_URL}/v3/files/copy" "{\"fileId\":\"${V3_PUB_UUID}\",\"type\":\"NETWORK\",\"targetId\":\"${W_SUB}\"}")
+W_NET_LOST=$(w_make "${B_AUTH}" "${BASE_URL}/v3/files/copy" "{\"fileId\":\"${V3_PUB_UUID}\",\"type\":\"NETWORK\",\"targetId\":\"${W_SUB}\"}")
+[[ -n "${W_NET_KEEP}" && -n "${W_NET_LOST}" ]] || api_fail "#235: could not copy the networks to transfer"
+wait_for_task_queue_drain "the #235 networks to transfer"
+
+# Transferring a network leaves its old owner a shortcut where the network was. While they can
+# write to that folder, that is where it goes.
+w_transfer "WRITE grantee transfers a network out of the subfolder" "${B_AUTH}" "${W_NET_KEEP}" "${P_UID1}"
+w_db_expect "their shortcut to it is created in the subfolder" "${W_SUB}" \
+  "SELECT COALESCE(parent::text,'top') FROM core.shortcut WHERE target='${W_NET_KEEP}' AND owneruuid='${P_UID2}'"
+
+W_REVOKE_HTTP=$(w_send "${A_AUTH}" POST "${BASE_URL}/v3/files/sharing/members" \
+  "{\"files\":{\"${W_ROOT}\":\"FOLDER\"},\"members\":{\"${P_UID2}\":null}}")
+[[ "${W_REVOKE_HTTP}" =~ ^2 ]] || api_fail "#235: revoking the WRITE grant returned HTTP ${W_REVOKE_HTTP}"
+w_expect "after the revoke the former grantee cannot create a folder in the subfolder" 401 \
+  "${B_AUTH}" POST "${BASE_URL}/v3/files/folders/" "{\"name\":\"w235-too-late\",\"parent\":\"${W_SUB}\"}"
+
+# A rename can arrive two ways: with the parent left out, or with the parent the client read sent
+# back unchanged. Neither is a placement. The second was refused with 401 while the check ran on
+# every request that named a parent.
+w_expect "former grantee renames own shortcut in the subfolder, parent omitted" 204 \
+  "${B_AUTH}" PUT "${BASE_URL}/v3/files/shortcuts/${W_OWN_SC}" '{"name":"w235-sc-renamed-1"}'
+w_expect "former grantee renames own shortcut in the subfolder, unchanged parent sent" 204 \
+  "${B_AUTH}" PUT "${BASE_URL}/v3/files/shortcuts/${W_OWN_SC}" "{\"name\":\"w235-sc-renamed-2\",\"parent\":\"${W_SUB}\"}"
+w_db_expect "the shortcut carries the second name and has not moved" "w235-sc-renamed-2|${W_SUB}" \
+  "SELECT name || '|' || parent FROM core.shortcut WHERE \\\"UUID\\\"='${W_OWN_SC}'"
+w_expect "former grantee renames own folder in the subfolder, parent omitted" 204 \
+  "${B_AUTH}" PUT "${BASE_URL}/v3/files/folders/${W_OWN_FOLDER}" '{"name":"w235-folder-renamed-1"}'
+w_expect "former grantee renames own folder in the subfolder, unchanged parent sent" 204 \
+  "${B_AUTH}" PUT "${BASE_URL}/v3/files/folders/${W_OWN_FOLDER}" "{\"name\":\"w235-folder-renamed-2\",\"parent\":\"${W_SUB}\"}"
+w_db_expect "the folder carries the second name and has not moved" "w235-folder-renamed-2|${W_SUB}" \
+  "SELECT name || '|' || parent FROM core.folder WHERE \\\"UUID\\\"='${W_OWN_FOLDER}'"
+# A parent that differs from the stored one is still a placement, and still refused.
+w_expect "former grantee cannot move the shortcut on to another folder they cannot write to" 401 \
+  "${B_AUTH}" PUT "${BASE_URL}/v3/files/shortcuts/${W_OWN_SC}" "{\"parent\":\"${W_ROOT}\"}"
+w_expect "former grantee cannot move the folder on to another folder they cannot write to" 401 \
+  "${B_AUTH}" PUT "${BASE_URL}/v3/files/folders/${W_OWN_FOLDER}" "{\"parent\":\"${W_ROOT}\"}"
+w_db_expect "the refused moves moved nothing into the shared root" 0 \
+  "SELECT (SELECT count(*) FROM core.shortcut WHERE parent='${W_ROOT}') + (SELECT count(*) FROM core.folder WHERE parent='${W_ROOT}' AND owneruuid='${P_UID2}')"
+
+# The same transfer after the revoke. The shortcut is a new item and the old owner may no longer
+# put one in that folder, so it goes to the top level of their account instead of being lost.
+w_transfer "former grantee transfers the network still sitting in the subfolder" "${B_AUTH}" "${W_NET_LOST}" "${P_UID1}"
+w_db_expect "their shortcut to it is created at their top level" "top" \
+  "SELECT COALESCE(parent::text,'top') FROM core.shortcut WHERE target='${W_NET_LOST}' AND owneruuid='${P_UID2}'"
+w_db_expect "exactly one shortcut was created for it" 1 \
+  "SELECT count(*) FROM core.shortcut WHERE target='${W_NET_LOST}'"
+w_db_expect "the network itself went to its new owner's top level" "${P_UID1}|top" \
+  "SELECT owneruuid || '|' || COALESCE(parent::text,'top') FROM core.network WHERE \\\"UUID\\\"='${W_NET_LOST}'"
+wait_for_task_queue_drain "the #235 transfers"
+
+# ── placing a network and deleting its folder at the same time (#235) ──
+# A network copy authorizes the folder, copies the files, and writes the parent last, so the folder
+# can be trashed in between. The write locks the live folder row and checks again, and a delete
+# locks the folders it covers before it reads what they hold. Each case below holds one side open
+# in a psql transaction and sends the other through the API: the request has to wait for the
+# transaction, and then act on what it committed.
+W_HOLD_SECONDS=10
+w_holders() { psql_ndex "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'PgSleep' AND query LIKE '%w235-hold%'"; }
+w_hold() { # sql [sql-after-the-wait] -> returns once a background transaction has run the first and is holding its locks
+  local waited=0 after="${2:-SELECT 1}"
+  docker exec "${CONTAINER_NAME}" bash -c "
+    DB_USER=\$(grep '^NdexDBUsername=' /apps/ndex/config/ndex.properties | cut -d= -f2-)
+    DB_PASS=\$(grep '^NdexDBDBPassword=' /apps/ndex/config/ndex.properties | cut -d= -f2-)
+    PGPASSWORD=\"\$DB_PASS\" psql -q -h 127.0.0.1 -p 5432 -U \"\$DB_USER\" -d ndex -c \"BEGIN; $1; SELECT pg_sleep(${W_HOLD_SECONDS}) /* w235-hold */; ${after}; COMMIT;\"
+  " >/dev/null 2>&1 &
+  W_HOLD_PID=$!
+  until [[ "$(w_holders)" == "1" ]]; do
+    [[ ${waited} -ge 20 ]] && api_fail "#235: the background transaction never got as far as holding its locks"
+    sleep 1; (( waited += 1 )) || true
+  done
+}
+w_released() { # label -> the request that just returned cannot have returned before the commit
+  local holders
+  holders=$(w_holders)
+  p_expect "$1" "${holders}" 0
+  wait "${W_HOLD_PID}" || true
+}
+w_staged_dirs() {
+  docker exec "${CONTAINER_NAME}" bash -c 'ls "$(grep "^NdexRoot=" /apps/ndex/config/ndex.properties | cut -d= -f2-)/data" | wc -l' | tr -d '[:space:]'
+}
+
+# 1. The folder is trashed while a copy into it is under way. The trashing is not committed when
+#    the copy starts, so the copy's first check passes; its last step must then refuse.
+W_RACE=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/folders/" '{"name":"write-check-235-race"}')
+[[ -n "${W_RACE}" ]] || api_fail "#235: could not create the folder to trash during a copy"
+W_NETS_BEFORE=$(psql_ndex "SELECT count(*) FROM core.network")
+W_DIRS_BEFORE=$(w_staged_dirs)
+w_hold "UPDATE core.folder SET is_deleted = true, show_in_trash = true WHERE \\\"UUID\\\" = '${W_RACE}'"
+w_expect "a copy into a folder that is trashed while the copy runs is refused" 401 \
+  "${A_AUTH}" POST "${BASE_URL}/v3/files/copy" "{\"fileId\":\"${V3_PUB_UUID}\",\"type\":\"NETWORK\",\"targetId\":\"${W_RACE}\"}"
+w_released "it was refused only once the trashing had committed"
+w_db_expect "the folder is in the trash" t "SELECT is_deleted FROM core.folder WHERE \\\"UUID\\\"='${W_RACE}'"
+w_db_expect "no network was left inside the trashed folder" 0 "SELECT count(*) FROM core.network WHERE parent='${W_RACE}'"
+w_db_expect "the refused copy left no network row behind" "${W_NETS_BEFORE}" "SELECT count(*) FROM core.network"
+W_DIRS_AFTER=$(w_staged_dirs)
+p_expect "the refused copy left no staged files behind" "${W_DIRS_AFTER}" "${W_DIRS_BEFORE}"
+
+# 2. The other order: a placement holds the folder, as lockFolderIfWritable does, and has put
+#    a network into it but not committed. Deleting the folder must wait, and then see the network.
+W_DEL=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/folders/" '{"name":"write-check-235-delete"}')
+W_NET_A1=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/copy" "{\"fileId\":\"${V3_PUB_UUID}\",\"type\":\"NETWORK\"}")
+W_NET_A2=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/copy" "{\"fileId\":\"${V3_PUB_UUID}\",\"type\":\"NETWORK\"}")
+[[ -n "${W_DEL}" && -n "${W_NET_A1}" && -n "${W_NET_A2}" ]] || api_fail "#235: could not create the folder and networks for the delete cases"
+wait_for_task_queue_drain "the #235 networks to place"
+w_place_held() { # network uuid
+  w_hold "SELECT 1 FROM core.folder WHERE \\\"UUID\\\" = '${W_DEL}' AND is_deleted = false FOR SHARE; UPDATE core.network SET parent = '${W_DEL}' WHERE \\\"UUID\\\" = '$1'"
+}
+
+#    Without force the folder has to be empty. It is not, once the placement commits.
+w_place_held "${W_NET_A1}"
+W_DEL_HTTP=$(p_code "${A_AUTH}" DELETE "${BASE_URL}/v3/files/folders/${W_DEL}")
+w_released "deleting a folder waits for a placement into it to commit"
+[[ ! "${W_DEL_HTTP}" =~ ^2 ]] || api_fail "#235: a folder that had just received a network was deleted as empty (HTTP ${W_DEL_HTTP})"
+api_pass "the delete then finds the folder is not empty and is refused (HTTP ${W_DEL_HTTP})"
+w_db_expect "the folder is still live, with the network live inside it" "0|0" \
+  "SELECT f.is_deleted::int || '|' || n.is_deleted::int FROM core.folder f JOIN core.network n ON n.parent = f.\\\"UUID\\\" WHERE f.\\\"UUID\\\"='${W_DEL}' AND n.\\\"UUID\\\"='${W_NET_A1}'"
+
+#    With force the delete takes its contents with it, and that has to include the late arrival.
+w_place_held "${W_NET_A2}"
+W_DEL_HTTP=$(p_code "${A_AUTH}" DELETE "${BASE_URL}/v3/files/folders/${W_DEL}?force=true")
+w_released "force-deleting a folder waits for a placement into it to commit"
+p_expect "the force delete then goes through" "${W_DEL_HTTP}" 204
+w_db_expect "both networks went into the trash with the folder, none left live inside it" "2|0" \
+  "SELECT count(*) || '|' || count(*) FILTER (WHERE NOT is_deleted) FROM core.network WHERE parent='${W_DEL}'"
+w_db_expect "the folder is in the trash" t "SELECT is_deleted FROM core.folder WHERE \\\"UUID\\\"='${W_DEL}'"
+
+# 3. A rename that sends back the parent it read, while another request moves the item. The move
+#    is held uncommitted, so the rename reads the old parent and takes the request for a rename.
+#    It must then write the name only: writing the parent back would undo the move.
+W_MV_FROM=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/folders/" '{"name":"write-check-235-move-from"}')
+W_MV_TO=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/folders/" '{"name":"write-check-235-move-to"}')
+[[ -n "${W_MV_FROM}" && -n "${W_MV_TO}" ]] || api_fail "#235: could not create the folders for the rename cases"
+W_MV_SC=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/shortcuts/" \
+  "{\"name\":\"w235-to-rename\",\"parent\":\"${W_MV_FROM}\",\"target\":\"${V3_PUB_UUID}\",\"targetType\":\"NETWORK\"}")
+W_MV_F=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/folders/" "{\"name\":\"w235-to-rename\",\"parent\":\"${W_MV_FROM}\"}")
+[[ -n "${W_MV_SC}" && -n "${W_MV_F}" ]] || api_fail "#235: could not create the shortcut and folder to rename"
+
+w_hold "UPDATE core.shortcut SET parent = '${W_MV_TO}' WHERE \\\"UUID\\\" = '${W_MV_SC}'"
+w_expect "a shortcut is renamed, with its old parent sent back, while it is being moved" 204 \
+  "${A_AUTH}" PUT "${BASE_URL}/v3/files/shortcuts/${W_MV_SC}" "{\"name\":\"w235-raced-sc\",\"parent\":\"${W_MV_FROM}\"}"
+w_released "the rename waited for the move to commit"
+w_db_expect "the shortcut is renamed and the move is kept" "w235-raced-sc|${W_MV_TO}" \
+  "SELECT name || '|' || parent FROM core.shortcut WHERE \\\"UUID\\\"='${W_MV_SC}'"
+
+w_hold "UPDATE core.folder SET parent = '${W_MV_TO}' WHERE \\\"UUID\\\" = '${W_MV_F}'"
+w_expect "a folder is renamed, with its old parent sent back, while it is being moved" 204 \
+  "${A_AUTH}" PUT "${BASE_URL}/v3/files/folders/${W_MV_F}" "{\"name\":\"w235-raced-folder\",\"parent\":\"${W_MV_FROM}\"}"
+w_released "the rename waited for the move to commit"
+w_db_expect "the folder is renamed and the move is kept" "w235-raced-folder|${W_MV_TO}" \
+  "SELECT name || '|' || parent FROM core.folder WHERE \\\"UUID\\\"='${W_MV_F}'"
+
+# 4. The folder a network sits in is trashed while the network is being transferred. The transfer
+#    decides where the old owner's shortcut goes before it commits, and writes the shortcut in a
+#    later transaction. That transaction must decide again, or the shortcut lands in the trash.
+W_TR=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/folders/" '{"name":"write-check-235-transfer"}')
+[[ -n "${W_TR}" ]] || api_fail "#235: could not create the folder to trash during a transfer"
+W_TR_NET=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/copy" "{\"fileId\":\"${V3_PUB_UUID}\",\"type\":\"NETWORK\",\"targetId\":\"${W_TR}\"}")
+[[ -n "${W_TR_NET}" ]] || api_fail "#235: could not copy the network to transfer"
+wait_for_task_queue_drain "the #235 network to transfer during a trashing"
+w_hold "UPDATE core.folder SET is_deleted = true, show_in_trash = true WHERE \\\"UUID\\\" = '${W_TR}'"
+w_transfer "a network is transferred while the folder it sits in is being trashed" "${A_AUTH}" "${W_TR_NET}" "${P_UID2}"
+w_released "the shortcut was written only once the trashing had committed"
+w_db_expect "the old owner's shortcut is at their top level, not inside the trashed folder" "top" \
+  "SELECT COALESCE(parent::text,'top') FROM core.shortcut WHERE target='${W_TR_NET}' AND owneruuid='${P_UID1}'"
+w_db_expect "the network went to its new owner" "${P_UID2}|top" \
+  "SELECT owneruuid || '|' || COALESCE(parent::text,'top') FROM core.network WHERE \\\"UUID\\\"='${W_TR_NET}'"
+
+# 5. Every other route that puts an item into a folder, against a folder that is trashed while the
+#    request is in flight. The first check runs on its own connection and passes, because the
+#    trashing is not committed yet. The folder's row is still there afterwards, so the insert or
+#    update would be accepted: only the check made in the writing transaction can refuse it.
+w_into_folder_being_trashed() { # label auth method url json   (__DEST__ in url and json is the folder)
+  local dest rows
+  dest=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/folders/" '{"name":"write-check-235-going"}')
+  [[ -n "${dest}" ]] || api_fail "#235: could not create a folder to trash ($1)"
+  w_hold "UPDATE core.folder SET is_deleted = true, show_in_trash = true WHERE \\\"UUID\\\" = '${dest}'"
+  w_expect "$1 a folder that is trashed meanwhile is refused" 401 "$2" "$3" "${4//__DEST__/${dest}}" "${5//__DEST__/${dest}}"
+  w_released "it was refused only once the trashing had committed"
+  rows=$(w_rows_in "${dest}")
+  p_expect "nothing was put into the trashed folder" "${rows}" 0
+}
+W_BM_NET=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/copy" "{\"fileId\":\"${V3_PUB_UUID}\",\"type\":\"NETWORK\"}")
+[[ -n "${W_BM_NET}" ]] || api_fail "#235: could not copy the network to move"
+wait_for_task_queue_drain "the #235 network to move"
+
+w_into_folder_being_trashed "creating a shortcut in" "${A_AUTH}" POST "${BASE_URL}/v3/files/shortcuts/" \
+  "{\"name\":\"w235-late-sc\",\"parent\":\"__DEST__\",\"target\":\"${V3_PUB_UUID}\",\"targetType\":\"NETWORK\"}"
+w_into_folder_being_trashed "copying a shortcut into" "${A_AUTH}" POST "${BASE_URL}/v3/files/copy" \
+  "{\"fileId\":\"${W_MV_SC}\",\"type\":\"SHORTCUT\",\"targetId\":\"__DEST__\"}"
+w_into_folder_being_trashed "moving a shortcut into" "${A_AUTH}" PUT "${BASE_URL}/v3/files/shortcuts/${W_MV_SC}" \
+  "{\"parent\":\"__DEST__\"}"
+w_into_folder_being_trashed "creating a folder in" "${A_AUTH}" POST "${BASE_URL}/v3/files/folders/" \
+  "{\"name\":\"w235-late-folder\",\"parent\":\"__DEST__\"}"
+w_into_folder_being_trashed "moving a folder into" "${A_AUTH}" PUT "${BASE_URL}/v3/files/folders/${W_MV_F}" \
+  "{\"parent\":\"__DEST__\"}"
+w_into_folder_being_trashed "moving a network into" "${A_AUTH}" POST "${BASE_URL}/v3/batch/networks/move" \
+  "{\"targetFolder\":\"__DEST__\",\"networks\":[\"${W_BM_NET}\"]}"
+w_into_folder_being_trashed "adding a network to a v2 network set in" "${A_AUTH}" POST "${BASE_URL}/v2/networkset/__DEST__/members" \
+  "[\"${V3_PUB_UUID}\"]"
+w_db_expect "the refused moves left the shortcut and the folder where they were" "${W_MV_TO}|${W_MV_TO}" \
+  "SELECT (SELECT parent FROM core.shortcut WHERE \\\"UUID\\\"='${W_MV_SC}') || '|' || (SELECT parent FROM core.folder WHERE \\\"UUID\\\"='${W_MV_F}')"
+
+#    Uploading a network into a folder: the entry and its folder are written in one transaction
+#    now, so a refusal leaves no network at the top level and no stored upload.
+W_UP=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/folders/" '{"name":"write-check-235-upload"}')
+[[ -n "${W_UP}" ]] || api_fail "#235: could not create the folder to trash during an upload"
+W_NETS_BEFORE=$(psql_ndex "SELECT count(*) FROM core.network")
+W_DIRS_BEFORE=$(w_staged_dirs)
+w_hold "UPDATE core.folder SET is_deleted = true, show_in_trash = true WHERE \\\"UUID\\\" = '${W_UP}'"
+W_UP_HTTP=$(curl -s -o /dev/null -w '%{http_code}' -X POST -u "${A_AUTH}" -H 'Content-Type: application/json' \
+  --data-binary "@${FIXTURES_DIR}/C. burnetii Network.cx2" "${BASE_URL}/v3/networks?folderId=${W_UP}")
+p_expect "uploading a network into a folder that is trashed meanwhile is refused" "${W_UP_HTTP}" 401
+w_released "it was refused only once the trashing had committed"
+w_db_expect "the refused upload left no network row behind" "${W_NETS_BEFORE}" "SELECT count(*) FROM core.network"
+W_DIRS_AFTER=$(w_staged_dirs)
+p_expect "the refused upload left no stored file behind" "${W_DIRS_AFTER}" "${W_DIRS_BEFORE}"
+
+# 6. Lock order. A forced delete locks the folder first and then, as it trashes each network, the
+#    row of that network's owner (the storage triggers on network update it). Copying a network
+#    inserts the clone, which locks the copier's row through the same triggers. If the copy locked
+#    the folder after that insert, the two would hold one lock each and wait for the other, and
+#    PostgreSQL would abort one of them. The transaction held here takes the delete's locks in the
+#    delete's order: the folder, then the copier's row. The marker it writes last is only there
+#    if it was not the one aborted.
+W_LO=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/folders/" '{"name":"write-check-235-lock-order"}')
+[[ -n "${W_LO}" ]] || api_fail "#235: could not create the folder for the lock-order case"
+w_hold "SELECT 1 FROM core.folder WHERE \\\"UUID\\\" = '${W_LO}' FOR UPDATE" \
+  "UPDATE core.ndex_user SET storage_usage = storage_usage WHERE \\\"UUID\\\" = '${P_UID1}'; UPDATE core.folder SET description = 'w235-not-aborted' WHERE \\\"UUID\\\" = '${W_LO}'"
+w_expect "a copy into a folder goes through while the folder and then the copier's row are locked" 201 \
+  "${A_AUTH}" POST "${BASE_URL}/v3/files/copy" "{\"fileId\":\"${V3_PUB_UUID}\",\"type\":\"NETWORK\",\"targetId\":\"${W_LO}\"}"
+w_released "the copy waited for the folder"
+w_db_expect "the transaction holding the folder was not aborted by a deadlock" "w235-not-aborted" \
+  "SELECT description FROM core.folder WHERE \\\"UUID\\\"='${W_LO}'"
+w_db_expect "the copied network is in the folder" 1 "SELECT count(*) FROM core.network WHERE parent='${W_LO}' AND is_deleted=false"
+
+# The copied network is indexed in the background; let that finish before the server is restarted below.
+wait_for_task_queue_drain "the #235 network copies and the folder delete"
 
 fi
 

@@ -168,6 +168,14 @@ public interface FolderDAO extends AutoCloseable {
 	 */
 	Permissions getEffectivePermission(UUID folderId, UUID userId) throws SQLException;
 
+	/**
+	 * As {@code NetworkDAO.lockFolderIfWritable}: establishes in this DAO's transaction that
+	 * {@code userId} may write into the live folder {@code folderId} and locks its row until the
+	 * transaction ends. Call it before the first write. A null folder is the top level and is
+	 * always writable.
+	 */
+	boolean lockFolderIfWritable(UUID folderId, UUID userId) throws SQLException;
+
 	String getFolderAccessKey(UUID folderId) throws SQLException, ObjectNotFoundException;
 
 	String enableFolderAccessKey(UUID folderId) throws SQLException, NdexException;

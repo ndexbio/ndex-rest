@@ -62,7 +62,7 @@ Networks and folders are, by default, created in the owner's Home directory, whi
       * **Folder**  
         * All read permissions \+  
           * Can rename Folders and Shortcuts  
-            * Can add new Shortcuts and Folders  
+            * Can add new Networks, Shortcuts and Folders. See [Putting an item into a folder](#putting-an-item-into-a-folder)  
       * **Shortcut**  
         * It is not possible to set permission on Shortcuts. They inherit target permissions  
       * **Network**  
@@ -107,6 +107,119 @@ count them.
   * Whenever permissions of a Folder are changed, the new permission propagates recursively through all nested Folders and Networks.   
     * For example, if a Network exists in a Folder and that Folder is then moved within another Folder, the permissions on the moved Folder propagate to the Network. If the moved Folder grants the user the Network a new permission, such as `write`, it overrides their old permission.   
     * Conversely, if a Network inherits `write` from a Folder, and is moved to another Folder that provides a read permission, the Network now inherits `read permission`.
+
+### Putting an item into a folder
+
+One rule covers every request that places a Folder, Shortcut or Network in a Folder, whether the
+request creates the item there, moves it there or copies it there.
+
+* The caller must own the destination Folder or hold `write` on it. `write` counts whether it was
+  granted on the Folder itself or inherited from a Folder above it.
+* The Home folder is the caller's own and needs no check. A request that names no destination
+  places the item there.
+* A request that names a destination the caller cannot write to answers `401` and writes nothing.
+  A destination that does not exist, or is in the trash, answers `401` as well, so the answer does
+  not reveal whether a UUID is in use.
+* Two operations place an item in a Folder the request does not name: restoring from the trash, and
+  the Shortcut an ownership transfer leaves behind. When the rule fails for them they place the
+  item in the caller's Home folder instead of failing.
+* The rule is about the destination only. Taking an item out of the Folder it is in needs ownership
+  of the item, and each route checks that separately.
+
+These are the requests the rule applies to, with the field that names the destination:
+
+| Request | Destination |
+| :---- | :---- |
+| `POST /v3/files/folders` | `parent` |
+| `PUT /v3/files/folders/{folderid}` | `parent`, when it differs from the Folder's current parent |
+| `POST /v3/files/shortcuts` | `parent` |
+| `PUT /v3/files/shortcuts/{shortcutid}` | `parent`, when it differs from the Shortcut's current parent |
+| `POST /v3/files/copy` (Network or Shortcut) | `targetId` |
+| `POST /v3/batch/networks/move` | `targetFolder` |
+| `POST /v3/networks` | `folderId` query parameter |
+| `POST /v2/networkset/{networksetid}/members` | the network set, which is a Folder: `networksetid` is its UUID, and each member is added as a Shortcut in it |
+| `POST /v3/files/trash/restore` | the Folder the item was in. If the caller cannot write to it, the item is restored to their Home folder instead of being refused. |
+
+The requests in the table check the rule up front with `FolderWriteGuard`
+(`org.ndexbio.rest.services.v3.files.FolderWriteGuard`). The trash restore is the exception: it
+applies the rule in `PostgresTrashDAO.canRestoreInto`, so that it can fall back to the Home folder
+instead of refusing. `FolderPlacementLock` applies the rule again in the transaction that writes the
+parent (see below).
+
+Any new route that sets a parent Folder must do both: call `FolderWriteGuard`, and call
+`lockFolderIfWritable` as the first statement of the transaction that writes the parent. The
+database does not enforce the rule. A trashed Folder keeps its row, so the foreign key on `parent`
+accepts a child that points at it.
+
+**Items stay where they are.** Withdrawing a user's `write` on a Folder does not move the items
+they put in it, and they can still rename those items there. A `PUT` can carry a rename two ways:
+with `parent` left out, or with the `parent` the item is already in sent back unchanged. Neither is
+a placement and neither is checked. In both forms the parent is not written: writing back the value
+the request read would undo a move that another request committed in between. A `parent` that
+differs from the stored one is a move, and is checked.
+
+**v2 network sets.** A network set is a Folder and its id is the Folder's UUID, so
+`POST /v2/networkset/{networksetid}/members` is treated as what it does: it creates a Shortcut in
+that Folder for each posted network, and follows this rule like `POST /v3/files/shortcuts`. It used
+to accept only the set's owner. A user who holds `write` on the Folder can now add members too, and
+the Shortcuts belong to that user. A set that is in the trash answers `401`. The other
+`/v2/networkset` write routes (update, delete, remove members, access key) change the set itself
+or take items out of it, which this rule does not cover, and still require the owner.
+
+**Uploading a network.** `POST /v3/networks?folderId=` writes the Network and its parent in one
+transaction, after locking the Folder. They used to be two commits, so a failure between them left
+the Network in the caller's Home folder. A refused upload leaves no Network and no stored file.
+
+**Transferring a network.** `POST /v3/files/sharing/transfer` moves the Network to the new owner's
+Home folder and leaves the old owner a Shortcut to it. The Shortcut is a new item. It is created in
+the Folder the Network was in if the old owner can write to that Folder, and in the old owner's
+Home folder otherwise. The Shortcut is written in a transaction after the transfer is committed, and
+that transaction decides where it goes, under the lock described below. A Folder trashed while the
+transfer runs means the Home folder, not a failed transfer.
+
+**A destination can change while a request is running.** A request checks the destination when it
+starts. The Folder can be moved to the trash, or the caller's access withdrawn, before the request
+writes the parent, and a trashed Folder's row is still there for the write to refer to. Two things
+close that gap:
+
+* Every request checks again in the transaction that writes the parent. It locks the destination's
+  row (`FOR SHARE`, live rows only) and resolves the caller's permission once more. If either
+  fails, the request answers `401`, its transaction is rolled back, and any files it stored or
+  copied are removed. The lock and the check are in `FolderPlacementLock`
+  (`org.ndexbio.common.models.dao.postgresql.FolderPlacementLock`), reached through
+  `lockFolderIfWritable` on the Network, Shortcut and Folder DAOs.
+* Deleting a Folder locks every Folder the delete covers (`FOR UPDATE`; the whole live subtree when
+  `force=true`) before it reads what they hold. With `force=true` the lock is repeated until it
+  finds no new Folder, because a subfolder can be committed into the subtree while the first pass
+  is waiting for its locks.
+
+Whichever request comes second waits for the first and then acts on what it committed. A placement
+that loses to a delete is refused. A delete that loses to a placement sees the new item: without
+`force` it is refused because the Folder is not empty, and with `force` the item goes to the trash
+with the Folder.
+
+**Lock order.** A request that puts an item into a Folder locks the Folder first, before its first
+write. A forced delete locks Folders first and the rows of what they hold afterwards, and through
+the storage triggers on `network` that includes the row of each Network owner in `ndex_user`.
+Inserting a Network locks its owner's row through the same triggers. A request that inserted first
+and locked the Folder second would take those two locks in the opposite order to a delete, and
+PostgreSQL would abort one of the two as a deadlock. Copying a Network and uploading one therefore
+lock the destination before they insert the Network. One consequence is that the destination stays
+locked while a copy regenerates the Network's files, so renaming or deleting that Folder waits for
+the copy.
+
+Not covered:
+
+* An upload through the MCP upload URL (`/mcp/upload`, issued by the `request_network_upload` tool)
+  goes through the same code as `POST /v3/networks`, so the rule is applied and a refused upload
+  stores nothing. The Folder is checked when the file is posted, not when the URL is issued, and
+  that servlet reports every failure as `500`, so a refused Folder answers `500` there and not `401`.
+* The transfer itself is not one transaction: the Network changes owner in one and the old owner's
+  Shortcut is written in another, and a request for several Networks commits them one at a time. A
+  failure in between is tracked in [#236](https://github.com/ndexbio/ndex-rest/issues/236).
+* Moving a Folder locks its new parent and then the Folder itself. A forced delete that covers both
+  locks them in UUID order, so the two can still deadlock; PostgreSQL aborts one of them and nothing
+  is left half written.
 
 ### Access key propagation through folders
 
@@ -174,6 +287,9 @@ In the API, we will add a new **files** endpoint in NDEx to handle folders and s
 
   }
   ```  
+
+  The caller must own every network, and must own the target folder or have `write` on it; see
+  [Putting an item into a folder](#putting-an-item-into-a-folder).
     
 * Set visibility on file `POST /v3/batch/files/setvisibility`
 
@@ -194,7 +310,7 @@ In the API, we will add a new **files** endpoint in NDEx to handle folders and s
 
   | name | string Name of the folder. |
   | :---- | :---- |
-  | parent | string The UUID of the parent folder that contains this folder. If the value is missing or null, the object will be created in user’s home directory. |
+  | parent | string The UUID of the parent folder that contains this folder. If the value is missing or null, the object will be created in user’s home directory. The caller must own the parent folder or have `write` on it; see [Putting an item into a folder](#putting-an-item-into-a-folder). |
 
   Response:
 
@@ -217,7 +333,7 @@ In the API, we will add a new **files** endpoint in NDEx to handle folders and s
 
   | name | string Name of the folder or shortcut. |
   | :---- | :---- |
-  | parent | string The ID of the parent folder that contains this object. If the value is missing or null, the object will be created in user’s home folder. |
+  | parent | string The ID of the parent folder that contains this object. If the value is missing or null, the object will be created in user’s home folder. The caller must own the parent folder or have `write` on it; see [Putting an item into a folder](#putting-an-item-into-a-folder). |
   | target | String UUID of the target. The target can be either a network, folder, or a shortcut.  |
 
   Response:
@@ -269,9 +385,13 @@ In the API, we will add a new **files** endpoint in NDEx to handle folders and s
   ```
   {  
 		“name”: <string> // new name  
-		“new_parent”: <uuid>  //UUID of the parent directory
+		“parent”: <uuid>  //UUID of the parent directory
   }
   ```
+
+  Each field is optional. A request that leaves one out does not change it. Moving follows
+  [Putting an item into a folder](#putting-an-item-into-a-folder), and a request that sends the
+  `parent` the folder is already in is a rename, not a move.
 
 * Copy a network or folder `POST /v3/files/copy`
 
@@ -285,6 +405,9 @@ In the API, we will add a new **files** endpoint in NDEx to handle folders and s
   }
   ```
 
+  The caller must own the destination folder or have `write` on it, and this is checked again
+  when the copy is written; see [Putting an item into a folder](#putting-an-item-into-a-folder).
+
 * Move or rename a shortcut `PUT /v3/files/shortcuts/<UUID>`  
 
   Body:
@@ -292,8 +415,12 @@ In the API, we will add a new **files** endpoint in NDEx to handle folders and s
   ```
   {  
 	 “name”: <string> // new name  
+	 “parent”: <uuid>  // UUID of the folder to move the shortcut into
   }
   ```
+
+  Each field is optional. A request that leaves one out does not change it. Moving follows
+  [Putting an item into a folder](#putting-an-item-into-a-folder).
 
 * Get a folder object `GET /v3/files/folders/<uuid>`
     
@@ -417,6 +544,9 @@ In the API, we will add a new **files** endpoint in NDEx to handle folders and s
   ``` 
           
   Response: return code 204  
+
+  The old owner is left a shortcut to each transferred network. Where that shortcut is created is
+  described in [Putting an item into a folder](#putting-an-item-into-a-folder).
     
 * Get my object count `GET /v3/files/count`
     
@@ -462,7 +592,9 @@ above instead, starting at the `home` literal and recursing per folder for depth
 **V3**  
 
 **POST** `/v3/networks`  
-Add query parameter named `folderid` which denotes parent folder for network
+Add query parameter named `folderId` which denotes parent folder for network. The caller must own
+that folder or have `write` on it, and the network and its folder are written in one transaction;
+see [Putting an item into a folder](#putting-an-item-into-a-folder).
 
 **GET** `/v3/networks/{networkid}/summary`  
 Returned json should include `folderid in result and showintrash`
@@ -538,7 +670,9 @@ and `properties` — so `PUT /{networksetid}/systemproperty` accepts `showcase` 
 matching the ruling for `PUT /v2/network/{networkid}/systemproperty` above. See the
 [V3 Migration Guide](../V3-Migration-Guide.md) §3 for the full per-endpoint mapping and the two places
 where behavior is deliberately narrower (access keys reach only same-owner member networks; adding
-members validates read access on every posted id).
+members validates read access on every posted id). Adding members is creating Shortcuts in the set's
+Folder, so it needs ownership of that Folder or `write` on it; see
+[Putting an item into a folder](#putting-an-item-into-a-folder).
 
 # Other Changes
 

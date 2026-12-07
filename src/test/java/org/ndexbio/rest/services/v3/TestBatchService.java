@@ -100,14 +100,20 @@ public class TestBatchService {
         expectLastCall();
         replay(mockFolderDAO);
 
+        // A request the first check lets in opens the writing transaction, which locks the folder
+        // and asks again before it writes. That second answer is expectTheMove: false stands for a
+        // folder moved to the trash, or closed to the caller, between the two.
         NetworkDAO mockNetworkDAO = createMock(NetworkDAO.class);
-        if (expectTheMove) {
-            expect(mockNetworkDAO.isAdmin(NETWORK, userId)).andReturn(true);
-            mockNetworkDAO.setNetworkFolder(NETWORK, TARGET_FOLDER);
-            expectLastCall();
-            expect(mockNetworkDAO.getNetworkVisibility(NETWORK)).andReturn(VisibilityType.PRIVATE);
-            mockNetworkDAO.commit();
-            expectLastCall();
+        if (Boolean.TRUE.equals(isOwner) || effective == Permissions.WRITE) {
+            expect(mockNetworkDAO.lockFolderIfWritable(TARGET_FOLDER, userId)).andReturn(expectTheMove);
+            if (expectTheMove) {
+                expect(mockNetworkDAO.isAdmin(NETWORK, userId)).andReturn(true);
+                mockNetworkDAO.setNetworkFolder(NETWORK, TARGET_FOLDER);
+                expectLastCall();
+                expect(mockNetworkDAO.getNetworkVisibility(NETWORK)).andReturn(VisibilityType.PRIVATE);
+                mockNetworkDAO.commit();
+                expectLastCall();
+            }
             mockNetworkDAO.close();
             expectLastCall();
         }
@@ -130,6 +136,16 @@ public class TestBatchService {
         dispatcher.invoke(httpRequest, response);
 
         verify(mockNetworkDAO, mockFolderDAO);
+    }
+
+    /**
+     * The first check passes and the folder is trashed before the parents are written. Its row is
+     * still there, so only the check made in the writing transaction can refuse this.
+     */
+    @Test
+    public void testMove_targetTrashedBeforeTheWrite_rejectedAndMovesNothing() throws Exception {
+        invokeMove(false, Permissions.WRITE, false);
+        assertEquals(Status.UNAUTHORIZED.getStatusCode(), response.getStatus());
     }
 
     /** Read-only on the destination must not permit moving networks into it. */

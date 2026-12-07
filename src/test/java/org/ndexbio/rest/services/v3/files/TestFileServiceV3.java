@@ -51,6 +51,7 @@ import org.ndexbio.model.object.TransferOwnershipRequest;
 import org.ndexbio.common.models.dao.NetworkDAO;
 import org.ndexbio.common.models.dao.ShortcutDAO;
 import org.ndexbio.model.object.NdexObjectUpdateStatus;
+import org.ndexbio.model.object.NdexShortcut;
 
 /**
  *
@@ -454,6 +455,104 @@ public class TestFileServiceV3 {
 	    dispatcher.invoke(httpRequest, response);
 
 	    assertEquals(Status.UNAUTHORIZED.getStatusCode(), response.getStatus());
+	}
+
+	// ── Copying a shortcut into a folder needs write access to that folder (issue #235) ─────────
+	//
+	// The copy used to be written into whatever folder the request named. Copying a network is held
+	// to the same rule, but its handler opens database connections directly, so that route is
+	// covered by the Docker integration suite instead.
+
+	/**
+	 * Drives POST /v3/files/copy for a shortcut, into a folder the caller does not own.
+	 *
+	 * @param effective the caller's effective permission on the target folder
+	 * @param expectCopy whether the request should get as far as creating the copy
+	 */
+	private void invokeCopyShortcutIntoFolder(Permissions effective, boolean expectCopy) throws Exception {
+	    UUID userId = UUID.randomUUID();
+	    UUID sourceId = UUID.randomUUID();
+	    UUID targetFolder = UUID.randomUUID();
+	    UUID pointsAt = UUID.randomUUID();
+	    User user = new User();
+	    user.setExternalId(userId);
+	    user.setUserName("tester");
+	    expect(mockHttpServletRequest.getAttribute("User")).andReturn(user).anyTimes();
+	    replay(mockHttpServletRequest);
+
+	    FolderDAO folderDAO = createMock(FolderDAO.class);
+	    expect(folderDAO.isFolderOwner(targetFolder, userId)).andReturn(false);
+	    expect(folderDAO.getEffectivePermission(targetFolder, userId)).andReturn(effective);
+	    folderDAO.close();
+	    expectLastCall();
+	    replay(folderDAO);
+
+	    // A request the first check lets in opens the writing transaction, which locks the folder and
+	    // asks again before the insert. That second answer is expectCopy: false stands for a folder
+	    // moved to the trash, or closed to the caller, between the two.
+	    ShortcutDAO shortcutDAO = createMock(ShortcutDAO.class);
+	    if (effective == Permissions.WRITE) {
+	        NdexShortcut source = new NdexShortcut();
+	        source.setName("Original");
+	        source.setTarget(pointsAt);
+	        source.setTargetType(FileType.NETWORK);
+	        expect(shortcutDAO.getShortcut(sourceId, userId)).andReturn(source);
+	        expect(shortcutDAO.lockFolderIfWritable(targetFolder, userId)).andReturn(expectCopy);
+	        if (expectCopy) {
+	            NdexObjectUpdateStatus status = new NdexObjectUpdateStatus();
+	            status.setUuid(UUID.randomUUID());
+	            expect(shortcutDAO.createShortcut(EasyMock.anyObject(UUID.class), EasyMock.eq(userId),
+	                    EasyMock.eq(targetFolder), EasyMock.eq("Copy of Original"), EasyMock.eq(pointsAt),
+	                    EasyMock.eq(FileType.NETWORK))).andReturn(status);
+	            shortcutDAO.commit();
+	            expectLastCall();
+	        }
+	        shortcutDAO.close();
+	        expectLastCall();
+	    }
+	    replay(shortcutDAO);   // strict: a refused request must create nothing
+
+	    DAOFactory mockDAOFactory = createMock(DAOFactory.class);
+	    expect(mockDAOFactory.getFolderDAO()).andReturn(folderDAO);
+	    expect(mockDAOFactory.getShortcutDAO()).andReturn(shortcutDAO).anyTimes();
+	    replay(mockDAOFactory);
+	    Configuration.getInstance().setDAOFactory(mockDAOFactory);
+
+	    CopyRequest request = new CopyRequest();
+	    request.setFileId(sourceId);
+	    request.setType(FileType.SHORTCUT);
+	    request.setTargetId(targetFolder);
+
+	    dispatcher.invoke(MockHttpRequest.post("/v3/files/copy")
+	        .content(new ObjectMapper().writeValueAsBytes(request))
+	        .contentType(MediaType.APPLICATION_JSON), response);
+
+	    verify(folderDAO, shortcutDAO);
+	}
+
+	/** The first check passes and the folder is trashed before the insert; its row is still there. */
+	@Test
+	public void testCopyShortcut_targetFolderTrashedBeforeTheInsert_rejectedAndCopiesNothing() throws Exception {
+	    invokeCopyShortcutIntoFolder(Permissions.WRITE, false);
+	    assertEquals(Status.UNAUTHORIZED.getStatusCode(), response.getStatus());
+	}
+
+	@Test
+	public void testCopyShortcut_noPermissionOnTargetFolder_rejectedAndCopiesNothing() throws Exception {
+	    invokeCopyShortcutIntoFolder(null, false);
+	    assertEquals(Status.UNAUTHORIZED.getStatusCode(), response.getStatus());
+	}
+
+	@Test
+	public void testCopyShortcut_readGranteeOnTargetFolder_rejectedAndCopiesNothing() throws Exception {
+	    invokeCopyShortcutIntoFolder(Permissions.READ, false);
+	    assertEquals(Status.UNAUTHORIZED.getStatusCode(), response.getStatus());
+	}
+
+	@Test
+	public void testCopyShortcut_writeGranteeOnTargetFolder_permitted() throws Exception {
+	    invokeCopyShortcutIntoFolder(Permissions.WRITE, true);
+	    assertEquals(Status.CREATED.getStatusCode(), response.getStatus());
 	}
 
 	@Test
@@ -1045,7 +1144,7 @@ public class TestFileServiceV3 {
 
 	    // Mock ShortcutDAO
 	    ShortcutDAO mockShortcutDAO = createMock(ShortcutDAO.class);
-	    expect(mockShortcutDAO.createShortcut(
+	    expect(mockShortcutDAO.createShortcutWhereWritable(
 	        EasyMock.anyObject(UUID.class),
 	        EasyMock.eq(userID),
 	        EasyMock.eq(parentId),
@@ -1081,6 +1180,96 @@ public class TestFileServiceV3 {
 	    dispatcher.invoke(httpRequest, response);
 		System.out.println("Response body: " + new String(response.getOutput()));
 	    assertEquals(Status.NO_CONTENT.getStatusCode(), response.getStatus());
+	}
+
+	// ── Where the old owner's shortcut goes (issue #235) ────────────────────────────────────────
+	//
+	// A network stays in a shared folder after its owner loses WRITE there. Transferring it leaves
+	// the old owner a shortcut, and a shortcut is a new item: it may go into that folder only if the
+	// old owner can write to it. ShortcutDAO.createShortcutWhereWritable decides that in the
+	// transaction that writes the shortcut, and TestPostgresShortcutDAO covers each answer. The
+	// service only has to pass on the folder the network was in, without deciding on its own.
+
+	/**
+	 * Drives POST /v3/files/sharing/transfer for one network sitting in {@code networkFolder} and
+	 * checks that the old owner's shortcut is asked for in that folder. The DAO factory hands out no
+	 * folder DAO, so a check of the folder made by the service itself would fail the request.
+	 *
+	 * @param networkFolder the folder the network is in, or null for the top level
+	 */
+	private void invokeTransferOfNetworkIn(UUID networkFolder) throws Exception {
+		UUID userID = UUID.randomUUID();
+		User oldOwner = new User();
+		oldOwner.setExternalId(userID);
+		expect(mockHttpServletRequest.getAttribute("User")).andReturn(oldOwner).anyTimes();
+		replay(mockHttpServletRequest);
+
+		UUID networkId = UUID.randomUUID();
+		UUID newOwnerId = UUID.randomUUID();
+		User newOwner = new User();
+		newOwner.setExternalId(newOwnerId);
+
+		NetworkDAO networkDAO = createMock(NetworkDAO.class);
+		expect(networkDAO.isAdmin(networkId, userID)).andReturn(true);
+		expect(networkDAO.getNetworkFolder(networkId)).andReturn(networkFolder);
+		expect(networkDAO.getNetworkName(networkId)).andReturn("Handed over");
+		expect(networkDAO.grantPrivilegeToUser(networkId, newOwnerId, Permissions.ADMIN)).andReturn(1);
+		networkDAO.setNetworkFolder(networkId, null);
+		expectLastCall();
+		networkDAO.commit();
+		expectLastCall();
+		expect(networkDAO.getNetworkVisibility(networkId)).andReturn(VisibilityType.PRIVATE);
+		networkDAO.close();
+		expectLastCall();
+		replay(networkDAO);
+
+		ShortcutDAO shortcutDAO = createMock(ShortcutDAO.class);
+		expect(shortcutDAO.createShortcutWhereWritable(EasyMock.anyObject(UUID.class), EasyMock.eq(userID),
+				networkFolder == null ? EasyMock.<UUID>isNull() : EasyMock.eq(networkFolder),
+				EasyMock.eq("Handed over"), EasyMock.eq(networkId), EasyMock.eq(FileType.NETWORK)))
+				.andReturn(new NdexObjectUpdateStatus());
+		shortcutDAO.commit();
+		expectLastCall();
+		expect(shortcutDAO.getShortcutVisibility(EasyMock.anyObject(UUID.class))).andReturn(VisibilityType.PRIVATE);
+		shortcutDAO.close();
+		expectLastCall();
+		replay(shortcutDAO);
+
+		UserDAO userDAO = createMock(UserDAO.class);
+		expect(userDAO.getUserById(newOwnerId, false, false)).andReturn(newOwner);
+		userDAO.close();
+		expectLastCall();
+		replay(userDAO);
+
+		DAOFactory daoFactory = createMock(DAOFactory.class);
+		expect(daoFactory.getNetworkDAO()).andReturn(networkDAO);
+		expect(daoFactory.getShortcutDAO()).andReturn(shortcutDAO);
+		expect(daoFactory.getUserDAO()).andReturn(userDAO);
+		replay(daoFactory);
+		Configuration.getInstance().setDAOFactory(daoFactory);
+
+		TransferOwnershipRequest request = new TransferOwnershipRequest();
+		request.setNetworks(List.of(networkId));
+		request.setNewOwner(newOwnerId);
+
+		dispatcher.invoke(MockHttpRequest.post("/v3/files/sharing/transfer")
+				.content(new ObjectMapper().writeValueAsBytes(request))
+				.contentType(MediaType.APPLICATION_JSON), response);
+
+		assertEquals(new String(response.getOutput()), Status.NO_CONTENT.getStatusCode(), response.getStatus());
+		verify(networkDAO, shortcutDAO, userDAO, daoFactory);
+	}
+
+	private static final UUID SHARED_FOLDER = UUID.fromString("eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee");
+
+	@Test
+	public void testTransfer_networkInAFolder_shortcutIsAskedForInThatFolder() throws Exception {
+		invokeTransferOfNetworkIn(SHARED_FOLDER);
+	}
+
+	@Test
+	public void testTransfer_networkAtTheTopLevel_shortcutIsAskedForAtTheTopLevel() throws Exception {
+		invokeTransferOfNetworkIn(null);
 	}
 
 	@Test

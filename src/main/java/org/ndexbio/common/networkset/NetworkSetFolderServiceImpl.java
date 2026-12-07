@@ -25,6 +25,7 @@ import org.ndexbio.model.object.NdexFolder;
 import org.ndexbio.model.object.NetworkSet;
 import org.ndexbio.model.object.ShortcutTargetStatus;
 import org.ndexbio.model.object.network.VisibilityType;
+import org.ndexbio.rest.services.v3.files.FolderWriteGuard;
 import org.ndexbio.rest.services.v3.files.handlers.AbstractFileTypeHandler;
 import org.ndexbio.rest.services.v3.files.handlers.FileTypeHandlerFactory;
 
@@ -241,27 +242,35 @@ public class NetworkSetFolderServiceImpl implements NetworkSetFolderService {
 			throw new BadRequestException("Cannot add network to network set " + folderId + ": " + e.getMessage());
 		}
 
-		try (FolderDAO folderDao = daoFactory.getFolderDAO()) {
+		try (ShortcutDAO shortcutDao = daoFactory.getShortcutDAO();
+				FolderDAO folderDao = daoFactory.getFolderDAO();
+				NetworkDAO networkDao = daoFactory.getNetworkDAO()) {
+			// A set is a folder, and adding a member puts a shortcut into it, so this is the same
+			// placement as POST /v3/files/shortcuts and takes the same lock, as the first statement of
+			// the transaction that inserts. The check the endpoint makes beforehand is on another
+			// connection: the set can be moved to the trash after it, and its row is still there for
+			// the insert to refer to.
+			if (!shortcutDao.lockFolderIfWritable(folderId, ownerId)) {
+				throw FolderWriteGuard.denied();
+			}
+
 			Set<UUID> existing = new LinkedHashSet<>(readMembers(folderDao, folderId,
 					MemberView.UNFILTERED, ownerId));
 
-			try (ShortcutDAO shortcutDao = daoFactory.getShortcutDAO();
-					NetworkDAO networkDao = daoFactory.getNetworkDAO()) {
-				for (UUID networkId : new LinkedHashSet<>(networkIds)) {
-					// createShortcut has no uniqueness guard, so skipping ids already in the set is what
-					// keeps a repeated POST from stacking duplicate shortcuts.
-					if (existing.contains(networkId)) {
-						continue;
-					}
-					UUID shortcutId = NdexUUIDFactory.INSTANCE.createNewNDExUUID();
-					shortcutDao.createShortcut(shortcutId, ownerId, folderId,
-							shortcutNameFor(networkDao, networkId), networkId, FileType.NETWORK);
-					created.add(shortcutId);
-					existing.add(networkId);
+			for (UUID networkId : new LinkedHashSet<>(networkIds)) {
+				// createShortcut has no uniqueness guard, so skipping ids already in the set is what
+				// keeps a repeated POST from stacking duplicate shortcuts.
+				if (existing.contains(networkId)) {
+					continue;
 				}
-				if (!created.isEmpty()) {
-					shortcutDao.commit();
-				}
+				UUID shortcutId = NdexUUIDFactory.INSTANCE.createNewNDExUUID();
+				shortcutDao.createShortcut(shortcutId, ownerId, folderId,
+						shortcutNameFor(networkDao, networkId), networkId, FileType.NETWORK);
+				created.add(shortcutId);
+				existing.add(networkId);
+			}
+			if (!created.isEmpty()) {
+				shortcutDao.commit();
 			}
 			return created;
 		} catch (SQLException | NdexException e) {

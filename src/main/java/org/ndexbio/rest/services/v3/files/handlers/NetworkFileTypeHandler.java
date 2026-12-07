@@ -16,7 +16,6 @@ import java.util.UUID;
 import org.apache.commons.io.FileUtils;
 import org.ndexbio.common.cx.CX2NetworkFileGenerator;
 import org.ndexbio.common.cx.CXNetworkFileGenerator;
-import org.ndexbio.common.models.dao.FolderDAO;
 import org.ndexbio.common.models.dao.NetworkDAO;
 import org.ndexbio.common.models.dao.postgresql.PostgresNetworkDAO;
 import org.ndexbio.common.models.dao.postgresql.UserDAO;
@@ -33,6 +32,7 @@ import org.ndexbio.model.object.User;
 import org.ndexbio.model.object.network.VisibilityType;
 import org.ndexbio.rest.Configuration;
 import org.ndexbio.rest.services.NetworkServiceV2;
+import org.ndexbio.rest.services.v3.files.FolderWriteGuard;
 import org.ndexbio.task.NdexServerQueue;
 import org.ndexbio.task.SolrIndexScope;
 import org.ndexbio.task.SolrTaskRebuildNetworkIdx;
@@ -64,13 +64,7 @@ public class NetworkFileTypeHandler extends AbstractFileTypeHandler {
             }
         }
 
-        if (targetId != null) {
-            try (FolderDAO folderDao = Configuration.getInstance().getDAOFactory().getFolderDAO()) {
-                if (!folderDao.isFolderOwner(targetId, userId)) {
-                    throw new UnauthorizedOperationException("User doesn't have access to the target folder.");
-                }
-            }
-        }
+        FolderWriteGuard.requireWritable(targetId, userId);
 
         UUID uuid = NdexUUIDFactory.INSTANCE.createNewNDExUUID();
         String uuidStr = uuid.toString();
@@ -80,7 +74,12 @@ public class NetworkFileTypeHandler extends AbstractFileTypeHandler {
         FileAttribute<Set<PosixFilePermission>> attr = PosixFilePermissions.asFileAttribute(perms);
         Files.createDirectory(tgt, attr);
 
-        copyNetworkFiles(srcNetUUID, uuidStr, attr);
+        try {
+            copyNetworkFiles(srcNetUUID, uuidStr, attr);
+        } catch (Exception e) {
+            discardStagedFiles(uuid);
+            throw e;
+        }
         createNetworkEntryAndFiles(uuid, user, srcNetUUID, targetId);
 
         NdexServerQueue.INSTANCE.addSystemTask(
@@ -212,26 +211,64 @@ public class NetworkFileTypeHandler extends AbstractFileTypeHandler {
         String cxFileName = Configuration.getInstance().getNdexRoot() + "/data/" + srcNetUUID + "/" + NetworkServiceV2.cx1NetworkFileName;
         long fileSize = new File(cxFileName).length();
 
-        try (PostgresNetworkDAO dao = new PostgresNetworkDAO()) {
-            dao.CreateCloneNetworkEntry(uuid, user.getExternalId(), user.getUserName(), fileSize, srcNetUUID);
+        PostgresNetworkDAO opened;
+        try {
+            opened = new PostgresNetworkDAO();
+        } catch (Exception e) {
+            // No connection, so no network row will ever refer to the staged directory.
+            discardStagedFiles(uuid);
+            throw e;
+        }
 
-            if (targetId != null) {
-                dao.setNetworkFolder(uuid, targetId);
+        try (PostgresNetworkDAO dao = opened) {
+            try {
+                // The folder was authorized before the files were copied, and copying takes long
+                // enough for it to have been trashed, or the caller's access to it withdrawn, since.
+                // So the answer is established again here, in the transaction that writes the
+                // parent, and the folder is locked against deletion until the commit.
+                //
+                // It comes before the clone is inserted because of what the insert locks: a trigger
+                // on network adds the file size to the owner's storage usage, which locks the
+                // owner's row. A forced delete of the folder locks the folder first and reaches that
+                // same row when it trashes a network of this owner. Locking the folder second here
+                // would take the two in the opposite order, and the requests could deadlock.
+                if (!dao.lockFolderIfWritable(targetId, user.getExternalId())) {
+                    throw FolderWriteGuard.denied();
+                }
+
+                dao.CreateCloneNetworkEntry(uuid, user.getExternalId(), user.getUserName(), fileSize, srcNetUUID);
+
+                CXNetworkFileGenerator g = new CXNetworkFileGenerator(uuid, dao);
+                g.reCreateCXFile();
+
+                CX2NetworkFileGenerator g2 = new CX2NetworkFileGenerator(uuid, dao);
+                String tmpFilePath = g2.createCX2File();
+                Files.move(
+                    Paths.get(tmpFilePath),
+                    Paths.get(Configuration.getInstance().getNdexRoot() + "/data/" + uuid + "/" + CX2NetworkLoader.cx2NetworkFileName),
+                    StandardCopyOption.ATOMIC_MOVE
+                );
+
+                if (targetId != null) {
+                    dao.setNetworkFolder(uuid, targetId);
+                }
+
+                dao.setFlag(uuid, "iscomplete", true);
+            } catch (Exception e) {
+                // Nothing is committed yet: the network row goes when this transaction is rolled
+                // back, so the staged directory would belong to no network.
+                discardStagedFiles(uuid);
+                throw e;
             }
-
-            CXNetworkFileGenerator g = new CXNetworkFileGenerator(uuid, dao);
-            g.reCreateCXFile();
-
-            CX2NetworkFileGenerator g2 = new CX2NetworkFileGenerator(uuid, dao);
-            String tmpFilePath = g2.createCX2File();
-            Files.move(
-                Paths.get(tmpFilePath),
-                Paths.get(Configuration.getInstance().getNdexRoot() + "/data/" + uuid + "/" + CX2NetworkLoader.cx2NetworkFileName),
-                StandardCopyOption.ATOMIC_MOVE
-            );
-
-            dao.setFlag(uuid, "iscomplete", true);
+            // Outside the cleanup above on purpose. If the commit itself fails it is not known
+            // whether the row was written, and files nothing refers to are recoverable where a
+            // live network with no files is not.
             dao.commit();
         }
+    }
+
+    /** Removes the data directory staged for a copy that will not be committed. */
+    private static void discardStagedFiles(UUID uuid) {
+        FileUtils.deleteQuietly(new File(Configuration.getInstance().getNdexRoot() + "/data/" + uuid));
     }
 }

@@ -55,7 +55,6 @@ import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 
 import org.ndexbio.common.importexport.ImporterExporterEntry;
-import org.ndexbio.common.models.dao.FolderDAO;
 import org.ndexbio.common.models.dao.NetworkDAO;
 import org.ndexbio.common.models.dao.postgresql.PostgresNetworkDAO;
 import org.ndexbio.common.models.dao.postgresql.TaskDAO;
@@ -64,9 +63,7 @@ import org.ndexbio.model.exceptions.BadRequestException;
 import org.ndexbio.model.exceptions.ForbiddenOperationException;
 import org.ndexbio.model.exceptions.NdexException;
 import org.ndexbio.model.exceptions.ObjectNotFoundException;
-import org.ndexbio.model.exceptions.UnauthorizedOperationException;
 import org.ndexbio.model.object.FileType;
-import org.ndexbio.model.object.Permissions;
 import org.ndexbio.model.object.MoveNetworksRequest;
 import org.ndexbio.model.object.NetworkExportRequestV2;
 import org.ndexbio.model.object.FileVisibilityRequest;
@@ -81,6 +78,7 @@ import org.ndexbio.model.object.network.VisibilityType;
 import org.ndexbio.rest.Configuration;
 import org.ndexbio.rest.filters.BasicAuthenticationFilter;
 import org.ndexbio.rest.services.NdexService;
+import org.ndexbio.rest.services.v3.files.FolderWriteGuard;
 import org.ndexbio.rest.services.v3.files.handlers.AbstractFileTypeHandler;
 import org.ndexbio.rest.services.v3.files.handlers.FileTypeHandlerFactory;
 import org.ndexbio.task.NdexServerQueue;
@@ -150,7 +148,11 @@ public class BatchService extends NdexService {
 	@Consumes(MediaType.APPLICATION_JSON)
 	@Operation(
 	    summary = "Move networks to a folder",
-	    description = "Moves a list of networks to the specified target folder. User must be the owner of the networks."
+	    description = "Moves a list of networks to the specified target folder. User must be the owner of the networks, "
+	                + "and must own the target folder or hold WRITE on it, granted on the folder itself or inherited "
+	                + "from a folder above it; otherwise the request is refused with 401. A target folder that does "
+	                + "not exist or is in the trash is refused the same way, including one moved to the trash while "
+	                + "the request is running."
 	)
 	public void moveNetworksToFolder(final MoveNetworksRequest request) throws Exception {
 	    if (request == null || request.getNetworks() == null || request.getNetworks().isEmpty()) {
@@ -163,22 +165,18 @@ public class BatchService extends NdexService {
 	    }
 
 	    // Owning the network only authorizes taking it out of where it is; writing it into the
-	    // destination has to be authorized against that folder as well. Effective permission is used
-	    // so WRITE inherited from an ancestor folder counts.
+	    // destination has to be authorized against that folder as well.
 	    UUID targetFolder = request.getTargetFolder();
-	    if (targetFolder != null) {
-	        try (FolderDAO folderDao = Configuration.getInstance().getDAOFactory().getFolderDAO()) {
-	            if (!folderDao.isFolderOwner(targetFolder, userId)
-	                    && Permissions.WRITE != folderDao.getEffectivePermission(targetFolder, userId)) {
-	                throw new UnauthorizedOperationException(
-	                        "User doesn't have write access to the target folder.");
-	            }
-	        }
-	    }
+	    FolderWriteGuard.requireWritable(targetFolder, userId);
 
 	    User user = getLoggedInUser();
 	    Map<UUID, VisibilityType> moved = new LinkedHashMap<>();
 	    try (NetworkDAO networkDao = Configuration.getInstance().getDAOFactory().getNetworkDAO()) {
+	        // The guard above answered on another connection; establish it again where the parents
+	        // are written, before the first of them.
+	        if (!networkDao.lockFolderIfWritable(targetFolder, userId)) {
+	            throw FolderWriteGuard.denied();
+	        }
 	        for (UUID netId : request.getNetworks()) {
 	        	if (!networkDao.isAdmin(netId, userId)) {
 	                throw new NdexException("User does not own network " + netId);

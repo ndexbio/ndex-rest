@@ -67,7 +67,10 @@ public class ShortcutServiceV3 extends NdexService {
                           Response:
                           - 201 Created: Shortcut created successfully - Location header contains URL to new shortcut
                           - 500 Internal Server Error: Invalid request parameters or target not accessible
-                          - 401 Unauthorized: Not authenticated
+                          - 401 Unauthorized: Not authenticated, or no write access to the parent folder. You must own
+                            the parent folder or hold WRITE on it, granted on the folder itself or inherited from a
+                            folder above it. A parent that does not exist or is in the trash is refused the same
+                            way, including one moved to the trash while the request is running.
                           """
 		)
 	public Response createShortcut(final ShortcutRequest request) throws Exception {
@@ -87,12 +90,19 @@ public class ShortcutServiceV3 extends NdexService {
 		
 		AbstractFileTypeHandler handler = fileTypeHandlerFactory.getHandler(request.getTargetType());
 		handler.validateShortcutTarget(request.getTarget(), userId);
-		
+
+		// Being able to read the target says nothing about the folder the shortcut goes into.
+		FolderWriteGuard.requireWritable(request.getParent(), userId);
+
 		UUID shortcutUUID = NdexUUIDFactory.INSTANCE.createNewNDExUUID();
 		VisibilityType visibility = request.getVisibility() != null ? request.getVisibility() : VisibilityType.PRIVATE;
 
 		NdexObjectUpdateStatus status;
 		try (ShortcutDAO dao = Configuration.getInstance().getDAOFactory().getShortcutDAO()) {
+			// The guard above answered on another connection. The folder can have been moved to the
+			// trash since, and its row is still there for the insert to refer to.
+			if (!dao.lockFolderIfWritable(request.getParent(), userId))
+				throw FolderWriteGuard.denied();
 			status = dao.createShortcut(shortcutUUID, userId, request.getParent(), request.getName(), request.getTarget(), request.getTargetType());
 			if (visibility != VisibilityType.PRIVATE) {
 				dao.setShortcutVisibility(shortcutUUID, visibility);
@@ -203,8 +213,13 @@ public class ShortcutServiceV3 extends NdexService {
                           
                           Response:
                           - 204 No Content: Success
-                          - 401 Unauthorized: Not authenticated or not owner
-                          - 500 Internal Server Error: Invalid UUID or parent folder
+                          - 401 Unauthorized: Not authenticated, not owner, or no write access to the new parent
+                            folder. You must own the new parent folder or hold WRITE on it, granted on the folder
+                            itself or inherited from a folder above it. A parent that does not exist or is in
+                            the trash is refused the same way, including one moved to the trash while the request
+                            is running. A request that sends the parent the shortcut is already in is a rename,
+                            not a move: it is not checked, and it writes the name only.
+                          - 500 Internal Server Error: Invalid UUID
                           """
 		)
 	public void updateShortcut(final ShortcutRequest request,
@@ -212,11 +227,30 @@ public class ShortcutServiceV3 extends NdexService {
 			throws NdexException,  SQLException, JsonProcessingException, Exception {
 
 		UUID shortcutId = UUID.fromString(shortcutIdStr);
+		UUID userId = getLoggedInUserId();
 		try (ShortcutDAO dao = Configuration.getInstance().getDAOFactory().getShortcutDAO()){
-			if ( !dao.isShortcutOwner(shortcutId, getLoggedInUserId()))
+			if ( !dao.isShortcutOwner(shortcutId, userId))
 				throw new UnauthorizedOperationException("Signed in user is not the owner of this shortcut.");
-			
-			dao.updateShortcut(shortcutId, request.getName(), request.getParent());
+
+			// Owning the shortcut authorizes taking it out of where it is, not putting it into the
+			// destination. Only a parent that differs from the stored one is a move: a client that
+			// renames a shortcut and sends its current parent along is not placing anything, and must
+			// not be refused because the owner has since lost WRITE on that folder.
+			UUID newParent = request.getParent();
+			if (newParent != null) {
+				if (newParent.equals(dao.getShortcut(shortcutId, userId).getParent())) {
+					// Not a move, so the parent is not written at all. Writing back the value just
+					// read would undo a move committed by another request in between, and would put
+					// the shortcut back into this folder without the check a move there has to pass.
+					newParent = null;
+				} else {
+					FolderWriteGuard.requireWritable(newParent, userId);
+					if (!dao.lockFolderIfWritable(newParent, userId))
+						throw FolderWriteGuard.denied();
+				}
+			}
+
+			dao.updateShortcut(shortcutId, request.getName(), newParent);
 			if (request.getVisibility() != null) {
 				dao.setShortcutVisibility(shortcutId, request.getVisibility());
 			}

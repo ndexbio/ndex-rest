@@ -273,6 +273,8 @@ public class PostgresFolderDAO extends NdexDBDAO implements FolderDAO {
 	public DeletedFileIds deleteFolder(UUID folderId, boolean force, boolean permanent) throws SQLException {
 	    Timestamp t = new Timestamp(System.currentTimeMillis());
 
+	    lockFoldersForDelete(folderId, force);
+
 	    if (!force) {
 	        // Check if folder is empty
 	        FileCount counts = getFolderChildCounts(folderId);
@@ -1153,9 +1155,75 @@ public class PostgresFolderDAO extends NdexDBDAO implements FolderDAO {
 	    }
 	}
 	
+	/**
+	 * Locks every folder a delete covers, before the delete reads anything about what they hold: the
+	 * named folder, plus its live descendants when forcing.
+	 *
+	 * <p>A request that puts an item into a folder locks that folder's row in the transaction that
+	 * writes the item (see {@code FolderPlacementLock}). Without a lock here the two
+	 * can interleave: this delete decides the folder is empty, or collects the items to delete with
+	 * it, and the other request then commits one more item into a folder that is about to be marked
+	 * deleted. With it, whichever comes second waits for the first and then sees what it did.</p>
+	 *
+	 * <p>Rows are locked in id order so that two overlapping deletes cannot lock each other out.</p>
+	 *
+	 * <p>When forcing, the statement is repeated until it locks the same number of rows twice in a
+	 * row. One pass is not enough: it finds the subtree as it was when the statement began, and then
+	 * waits for any request that was adding a subfolder to it. That subfolder is committed by the time
+	 * the wait ends, was not in the pass, and is therefore part of this delete but not locked. A
+	 * later pass sees it. Once a folder is locked nothing can be created in it or moved into or out
+	 * of it, because the foreign key on {@code folder.parent} makes such a write wait for this lock,
+	 * so the set only grows and the repetition ends.</p>
+	 */
+	private void lockFoldersForDelete(UUID folderId, boolean force) throws SQLException {
+	    // "for update" is in lower case on purpose; please keep it. These statements lock rows and
+	    // write nothing. The tests of the trash-bin rules (PR #232) tell a write by an upper-case
+	    // UPDATE or DELETE in the SQL, so an upper-case FOR UPDATE here is counted as one and two of
+	    // them fail once the two branches are merged.
+	    String sql = force
+	        ? "WITH RECURSIVE tree AS ("
+	          + "  SELECT \"UUID\" FROM folder WHERE \"UUID\" = ?"
+	          + "  UNION"
+	          + "  SELECT c.\"UUID\" FROM folder c JOIN tree t ON c.parent = t.\"UUID\" WHERE c.is_deleted = false"
+	          + ") SELECT f.\"UUID\" FROM folder f WHERE f.\"UUID\" IN (SELECT \"UUID\" FROM tree)"
+	          + " ORDER BY f.\"UUID\" for update of f"
+	        : "SELECT \"UUID\" FROM folder WHERE \"UUID\" = ? for update";
+	    int locked = lockRows(sql, folderId);
+	    while (force) {
+	        int lockedNow = lockRows(sql, folderId);
+	        if (lockedNow == locked) {
+	            break;
+	        }
+	        locked = lockedNow;
+	    }
+	}
+
+	/** Runs a row-locking query for its locks and returns how many rows it locked. */
+	private int lockRows(String sql, UUID folderId) throws SQLException {
+	    int rows = 0;
+	    try (PreparedStatement pst = db.prepareStatement(sql)) {
+	        pst.setObject(1, folderId);
+	        // execute() and not executeQuery(): the rows are read again by the statements that follow,
+	        // and only their number matters here.
+	        if (pst.execute()) {
+	            try (ResultSet rs = pst.getResultSet()) {
+	                while (rs != null && rs.next()) {
+	                    rows++;
+	                }
+	            }
+	        }
+	    }
+	    return rows;
+	}
+
 	@Override
 	public Permissions getEffectivePermission(UUID folderId, UUID userId) throws SQLException {
 	    return permissionResolver.effectiveFolderPermission(folderId, userId);
+	}
+
+	@Override
+	public boolean lockFolderIfWritable(UUID folderId, UUID userId) throws SQLException {
+	    return FolderPlacementLock.lockIfWritable(db, permissionResolver, folderId, userId);
 	}
 
 	@Override

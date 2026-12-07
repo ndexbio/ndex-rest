@@ -19,6 +19,7 @@ import java.util.Collections;
 import java.util.Set;
 
 import org.easymock.Capture;
+import org.easymock.CaptureType;
 import org.ndexbio.common.models.dao.AccessKeyResolver;
 import org.ndexbio.common.models.dao.FilePermissionResolver;
 import org.ndexbio.model.exceptions.BadRequestException;
@@ -403,6 +404,100 @@ public class TestPostgresNetworkDAO {
         dao.getNetworkV3SummariesByIdStrList(List.of("not-a-uuid"), UUID.randomUUID(), null, null);
     }
 
+
+    // ── the folder is locked and checked in the transaction that writes into it (issue #235) ────
+    //
+    // A route authorizes the destination folder before it starts, on another connection. The folder
+    // can be trashed before the parent is written, and its row is still there, so the write would
+    // leave a live network inside a deleted folder. lockFolderIfWritable locks the live folder row
+    // and checks the permission again, in the transaction that is about to write.
+
+    private static final UUID DEST = UUID.fromString("77777777-7777-7777-7777-777777777777");
+
+    /**
+     * A connection whose first query — the lock on the folder row — finds a live row or does not.
+     * Every statement prepared on it is captured, in order.
+     */
+    private static Connection placingInto(boolean folderIsLive, Capture<String> sql) throws SQLException {
+        ResultSet rs = createNiceMock(ResultSet.class);
+        expect(rs.next()).andReturn(folderIsLive);
+        PreparedStatement pst = createNiceMock(PreparedStatement.class);
+        expect(pst.executeQuery()).andReturn(rs);
+        replay(rs, pst);
+
+        Connection conn = createMock(Connection.class);
+        expect(conn.prepareStatement(capture(sql))).andReturn(pst).anyTimes();
+        replay(conn);
+        return conn;
+    }
+
+    @Test
+    public void testATrashedFolderIsNotWritableAndItsPermissionIsNotLookedUp() throws Exception {
+        Capture<String> sql = newCapture(CaptureType.ALL);
+        // Strict and with no expectations: with no live folder there is no permission to look up.
+        FilePermissionResolver resolver = createMock(FilePermissionResolver.class);
+        replay(resolver);
+
+        PostgresNetworkDAO dao = new PostgresNetworkDAO(placingInto(false, sql));
+        dao.setPermissionResolver(resolver);
+
+        assertFalse(dao.lockFolderIfWritable(DEST, VIEWER));
+        verify(resolver);
+    }
+
+    /**
+     * The lock is what makes the check hold until the commit: it has to be taken on a live row only,
+     * and in a mode a folder delete has to wait for.
+     */
+    @Test
+    public void testTheLiveFolderRowIsLockedInAModeADeleteWaitsFor() throws Exception {
+        Capture<String> sql = newCapture(CaptureType.ALL);
+        FilePermissionResolver resolver = createMock(FilePermissionResolver.class);
+        expect(resolver.effectiveFolderPermission(DEST, VIEWER)).andReturn(Permissions.WRITE);
+        replay(resolver);
+
+        PostgresNetworkDAO dao = new PostgresNetworkDAO(placingInto(true, sql));
+        dao.setPermissionResolver(resolver);
+
+        assertTrue(dao.lockFolderIfWritable(DEST, VIEWER));
+
+        assertEquals("the lock is the only statement", 1, sql.getValues().size());
+        String lock = sql.getValues().get(0).toLowerCase();
+        assertTrue("the folder row must be locked: " + lock, lock.contains("from folder"));
+        assertTrue("only a live folder may be locked: " + lock, lock.contains("is_deleted = false"));
+        assertTrue("the lock must be one a delete waits for: " + lock, lock.endsWith("for share"));
+        verify(resolver);
+    }
+
+    /** The folder being live is not enough; the caller's access can have been withdrawn as well. */
+    @Test
+    public void testALiveFolderTheCallerCanOnlyReadIsNotWritable() throws Exception {
+        Capture<String> sql = newCapture(CaptureType.ALL);
+        FilePermissionResolver resolver = createMock(FilePermissionResolver.class);
+        expect(resolver.effectiveFolderPermission(DEST, VIEWER)).andReturn(Permissions.READ);
+        replay(resolver);
+
+        PostgresNetworkDAO dao = new PostgresNetworkDAO(placingInto(true, sql));
+        dao.setPermissionResolver(resolver);
+
+        assertFalse(dao.lockFolderIfWritable(DEST, VIEWER));
+        verify(resolver);
+    }
+
+    /** The top level is the caller's own account: nothing to lock and nothing to look up. */
+    @Test
+    public void testTheTopLevelIsWritableWithoutALockOrALookup() throws Exception {
+        Capture<String> sql = newCapture(CaptureType.ALL);
+        FilePermissionResolver resolver = createMock(FilePermissionResolver.class);
+        replay(resolver);
+
+        PostgresNetworkDAO dao = new PostgresNetworkDAO(placingInto(true, sql));
+        dao.setPermissionResolver(resolver);
+
+        assertTrue(dao.lockFolderIfWritable(null, VIEWER));
+        assertFalse("nothing should be prepared", sql.hasCaptured());
+        verify(resolver);
+    }
 
     // ── certified must stay in the shared-listing projections ─────────────────
     //
