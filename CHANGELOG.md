@@ -41,12 +41,14 @@ from the trash, and the shortcut an ownership transfer leaves behind.
   checked. It writes the name only, so it cannot undo a move made by another request at the same
   moment.
   - **The folder is checked again in the transaction that writes into it.** If the folder was moved
-  to the trash, or the caller's access to it withdrawn, while the request was running, the request
-  answers `401` and leaves nothing behind. It used to succeed and leave a live item inside the
-  trashed folder. This applies to creating, moving and copying shortcuts, creating and moving
-  folders, moving networks, copying a network, uploading one with `folderId`, and adding networks
-  to a v2 network set. Deleting a folder waits for a request that is writing into it, and then sees
-  the new item.
+  to the trash, or the caller's access to it withdrawn, between the first check and this one, the
+  request answers `401` and leaves nothing behind. It used to succeed and leave a live item inside
+  the trashed folder. From this check until the request finishes the folder cannot be moved to the
+  trash. Access withdrawn after this check does not stop the request: the item is placed, as it
+  would have been had the request finished a moment earlier. This applies to creating, moving and
+  copying shortcuts, creating and moving folders, moving networks, copying a network, uploading
+  one with `folderId`, and adding networks to a v2 network set. Deleting a folder waits for a
+  request that is writing into it, and then sees the new item.
   - **Uploading a network into a folder is one transaction.** The network and its folder used to be
   written separately, so a failure in between left the network at the top level of the account.
   - **Transferring a network no longer puts a shortcut where the old owner cannot write.**

@@ -180,18 +180,22 @@ transfer runs means the Home folder, not a failed transfer.
 **A destination can change while a request is running.** A request checks the destination when it
 starts. The Folder can be moved to the trash, or the caller's access withdrawn, before the request
 writes the parent, and a trashed Folder's row is still there for the write to refer to. Two things
-close that gap:
+deal with that:
 
 * Every request checks again in the transaction that writes the parent. It locks the destination's
   row (`FOR SHARE`, live rows only) and resolves the caller's permission once more. If either
   fails, the request answers `401`, its transaction is rolled back, and any files it stored or
   copied are removed. The lock and the check are in `FolderPlacementLock`
   (`org.ndexbio.common.models.dao.postgresql.FolderPlacementLock`), reached through
-  `lockFolderIfWritable` on the Network, Shortcut and Folder DAOs.
+  `lockFolderIfWritable` on the Network, Shortcut and Folder DAOs. The lock keeps the Folder live
+  until the request commits. The permission is the one read at that point and is not held; see
+  "Not covered" below.
 * Deleting a Folder locks every Folder the delete covers (`FOR UPDATE`; the whole live subtree when
   `force=true`) before it reads what they hold. With `force=true` the lock is repeated until it
   finds no new Folder, because a subfolder can be committed into the subtree while the first pass
-  is waiting for its locks.
+  is waiting for its locks. "No new Folder" means none that an earlier pass had not locked. The
+  number of Folders found is not enough to tell: one Folder can be moved out of the subtree while
+  another is added, and the passes then find the same number but not the same Folders.
 
 Whichever request comes second waits for the first and then acts on what it committed. A placement
 that loses to a delete is refused. A delete that loses to a placement sees the new item: without
@@ -210,6 +214,17 @@ the copy.
 
 Not covered:
 
+* Access withdrawn after the second check does not stop a request. The second check reads the
+  caller's permission when the writing transaction starts. If `write` is removed or lowered after
+  that, or a Folder above the destination is moved out from under the grant, the request still
+  places its item. For most routes that is a matter of a few statements; a Network copy regenerates
+  the Network's files in between, which can take much longer. This is deliberate. The result is the
+  one the request would have left by finishing just before the change, and "Items stay where they
+  are" above already allows it, so it is not a state that could not arise otherwise. A live item
+  in a trashed Folder is such a state, which is why the Folder itself is locked. Holding the
+  permission as well would mean locking the grant and every Folder above the destination for the
+  length of the request, so that renaming any of them waits for a running copy, or making each
+  change of permission wait for every request writing below the Folder.
 * An upload through the MCP upload URL (`/mcp/upload`, issued by the `request_network_upload` tool)
   goes through the same code as `POST /v3/networks`, so the rule is applied and a refused upload
   stores nothing. The Folder is checked when the file is posted, not when the URL is issued, and

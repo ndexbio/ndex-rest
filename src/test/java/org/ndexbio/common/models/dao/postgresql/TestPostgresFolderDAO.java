@@ -821,6 +821,45 @@ public class TestPostgresFolderDAO {
         verify(pst);
     }
 
+    /**
+     * Two passes that lock the same number of folders have not necessarily locked the same folders.
+     * A folder can be moved out of the subtree before its row is locked while another is committed
+     * into it, and the one that is new may be given a subfolder while the pass waits for its row.
+     * Ending on equal counts left that subfolder unlocked, so a request could still put an item into
+     * it while it was being trashed. The lock ends only when a pass finds no folder it had not seen.
+     */
+    @Test
+    public void forceDeleteKeepsLockingWhenAPassFindsDifferentFoldersOfTheSameNumber() throws Exception {
+        Capture<String> sql = newCapture(CaptureType.ALL);
+        ResultSet nothing = createNiceMock(ResultSet.class);
+        replay(nothing);
+
+        // SUBFOLDER leaves and NETWORK arrives (two folders both times), then SHORTCUT is found
+        // inside NETWORK, then nothing new. The ids are only ids here; all four stand for folders.
+        PreparedStatement pst = createNiceMock(PreparedStatement.class);
+        expect(pst.execute()).andReturn(true).times(4);
+        expect(pst.getResultSet()).andReturn(uuidRows(FOLDER, SUBFOLDER));
+        expect(pst.getResultSet()).andReturn(uuidRows(FOLDER, NETWORK));
+        expect(pst.getResultSet()).andReturn(uuidRows(FOLDER, NETWORK, SHORTCUT));
+        expect(pst.getResultSet()).andReturn(uuidRows(FOLDER, NETWORK, SHORTCUT));
+        expect(pst.executeQuery()).andReturn(nothing).anyTimes();
+        expect(pst.executeUpdate()).andReturn(1).anyTimes();
+        replay(pst);
+        Connection conn = createNiceMock(Connection.class);
+        expect(conn.prepareStatement(capture(sql))).andReturn(pst).anyTimes();
+        replay(conn);
+
+        new PostgresFolderDAO(conn).deleteFolder(FOLDER, true, false);
+
+        List<String> issued = sql.getValues();
+        int passes = 0;
+        while (issued.get(passes).toLowerCase().endsWith("for update of f")) {
+            passes++;
+        }
+        assertEquals("two folders, two different folders, three, then three again", 4, passes);
+        verify(pst);
+    }
+
     /** Without force the delete covers one folder, which cannot grow: one pass. */
     @Test
     public void nonForceDeleteLocksOnce() throws Exception {

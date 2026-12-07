@@ -318,7 +318,7 @@ public class FileServiceV3 extends NdexService {
 
                           To copy a network or shortcut to your home directory, set `targetId` to `null` or omit it entirely from the request body.
                           To copy into a folder, you must own that folder or hold WRITE on it, granted on the folder itself or inherited from a folder above it.
-                          The folder is checked again when the copy is written. If the folder was moved to the trash, or your access to it withdrawn, while the copy was running, the request answers 401 and creates nothing.
+                          The folder is checked again when the copy starts writing to the database. If the folder was moved to the trash by then, or your access to it withdrawn, the request answers 401 and creates nothing. From then on the folder cannot be moved to the trash until the copy has finished. Access withdrawn after that point does not stop the copy.
 
                           
                           Database Tables:

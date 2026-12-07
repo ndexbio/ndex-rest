@@ -15,8 +15,23 @@ import org.ndexbio.model.object.Permissions;
  *
  * <p>The services check this before they start, with {@code FolderWriteGuard}. That check runs on its
  * own connection and is an answer at one moment. A request that does anything else between that check
- * and the write of the parent has to ask again as part of the write, and hold the answer until it
- * commits. That is what this does.</p>
+ * and the write of the parent has to ask again as part of the write. That is what this does.</p>
+ *
+ * <p><b>The two halves of the answer are not held the same way, on purpose.</b> That the folder is
+ * live is held until the commit: its row is locked, and a delete waits for that lock. So is who owns
+ * the folder, which is on the same row. That the caller holds WRITE is the answer at the moment
+ * this is called, and is not held. A grant can be removed or lowered after this returns, or a folder
+ * above this one moved out from under the grant, and the request still places its item when it
+ * commits.</p>
+ *
+ * <p>That is left as it is because the result is one the rules already allow. It is what the request
+ * would have left by finishing a moment before the change, and items stay where they are when access
+ * is withdrawn. A live item in a trashed folder is different: no order of requests may produce it,
+ * which is why the folder is locked. Holding the permission too would mean locking the grant rows and
+ * every folder above this one for as long as the request runs, so that renaming any of them waits for
+ * a network copy to regenerate its files, or making every change of permission wait for the requests
+ * writing below the folder. Both add waiting and new lock orders. This was raised in the review of
+ * PR #237 and decided then; the specification records it under "Not covered".</p>
  *
  * <p>It has to come before the first write of the transaction; see
  * {@code NetworkDAO.lockFolderIfWritable} for the lock order this keeps.</p>

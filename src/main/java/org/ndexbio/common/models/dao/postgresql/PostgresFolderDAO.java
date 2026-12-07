@@ -12,6 +12,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -1167,13 +1168,28 @@ public class PostgresFolderDAO extends NdexDBDAO implements FolderDAO {
 	 *
 	 * <p>Rows are locked in id order so that two overlapping deletes cannot lock each other out.</p>
 	 *
-	 * <p>When forcing, the statement is repeated until it locks the same number of rows twice in a
-	 * row. One pass is not enough: it finds the subtree as it was when the statement began, and then
-	 * waits for any request that was adding a subfolder to it. That subfolder is committed by the time
-	 * the wait ends, was not in the pass, and is therefore part of this delete but not locked. A
-	 * later pass sees it. Once a folder is locked nothing can be created in it or moved into or out
-	 * of it, because the foreign key on {@code folder.parent} makes such a write wait for this lock,
-	 * so the set only grows and the repetition ends.</p>
+	 * <p>When forcing, the statement is repeated until a pass finds no folder that an earlier pass
+	 * had not already locked. One pass is not enough: it finds the subtree as it was when the
+	 * statement began, and then waits for any request that was adding a subfolder to it. That
+	 * subfolder is committed by the time the wait ends, was not in the pass, and is therefore part of
+	 * this delete but not locked. A later pass sees it.</p>
+	 *
+	 * <p>The passes are compared by which folders they found, not by how many; please keep it that
+	 * way. The subtree can lose a folder as well as gain one. A folder whose own row is not locked
+	 * yet can still be moved out, because a move writes that row and not its parent's. So a pass that
+	 * finds as many folders as the one before can have found different ones, and a folder that is new
+	 * to it may have been given a subfolder while the pass waited for its row. Comparing counts ended
+	 * the repetition there and left that subfolder unlocked.</p>
+	 *
+	 * <p>The last pass finds only folders this transaction had locked before the pass began, so it
+	 * waited for nothing. Nothing can be created in a locked folder or moved into it: the request
+	 * doing so locks the folder first (see {@code FolderPlacementLock}), and the foreign key on
+	 * {@code folder.parent} waits for this lock as well. The subtree that pass found is therefore
+	 * complete and stays so until the commit. Every other pass locks at least one more folder, so
+	 * the repetition ends once no request is adding one.</p>
+	 *
+	 * <p>A folder that was moved out while a pass waited is still locked by that pass, and stays
+	 * locked until the commit. That only makes later requests on it wait.</p>
 	 */
 	private void lockFoldersForDelete(UUID folderId, boolean force) throws SQLException {
 	    // "for update" is in lower case on purpose; please keep it. These statements lock rows and
@@ -1188,27 +1204,24 @@ public class PostgresFolderDAO extends NdexDBDAO implements FolderDAO {
 	          + ") SELECT f.\"UUID\" FROM folder f WHERE f.\"UUID\" IN (SELECT \"UUID\" FROM tree)"
 	          + " ORDER BY f.\"UUID\" for update of f"
 	        : "SELECT \"UUID\" FROM folder WHERE \"UUID\" = ? for update";
-	    int locked = lockRows(sql, folderId);
-	    while (force) {
-	        int lockedNow = lockRows(sql, folderId);
-	        if (lockedNow == locked) {
-	            break;
-	        }
-	        locked = lockedNow;
+	    Set<UUID> locked = new HashSet<>(lockRows(sql, folderId));
+	    boolean foundMore = force;
+	    while (foundMore) {
+	        foundMore = locked.addAll(lockRows(sql, folderId));
 	    }
 	}
 
-	/** Runs a row-locking query for its locks and returns how many rows it locked. */
-	private int lockRows(String sql, UUID folderId) throws SQLException {
-	    int rows = 0;
+	/** Runs a row-locking query for its locks and returns the ids of the folders it locked. */
+	private List<UUID> lockRows(String sql, UUID folderId) throws SQLException {
+	    List<UUID> rows = new ArrayList<>();
 	    try (PreparedStatement pst = db.prepareStatement(sql)) {
 	        pst.setObject(1, folderId);
 	        // execute() and not executeQuery(): the rows are read again by the statements that follow,
-	        // and only their number matters here.
+	        // and are wanted here only for which folders they are.
 	        if (pst.execute()) {
 	            try (ResultSet rs = pst.getResultSet()) {
 	                while (rs != null && rs.next()) {
-	                    rows++;
+	                    rows.add((UUID) rs.getObject(1));
 	                }
 	            }
 	        }
