@@ -72,7 +72,15 @@ as real children:
 
 - `POST /v3/batch/networks/move` — bulk reparent (target folder + list of network UUIDs, owner
   only). No content transfer; this is the normal way to fix up a migrated folder.
-- `?folderId=` on v3 network create/update — places a network in a folder as you write it.
+- `?folderId=` on v3 network create (`POST /v3/networks`) — places a network in a folder as you
+  write it. Updating a network does not take it; move an existing network with the batch move above.
+
+Putting anything into a folder — a network, a shortcut or a subfolder, whether you create it there,
+move it there or copy it there — requires that you own the folder or hold `write` on it, granted on
+the folder itself or inherited from a folder above it. A request that fails this check returns
+**401** and changes nothing. The top level of your own account needs no check. The full rule is in
+[specifications/FOLDER_SHORTCUT_SPECIFICATION.md](specifications/FOLDER_SHORTCUT_SPECIFICATION.md),
+under "Putting an item into a folder".
 
 ---
 
@@ -209,7 +217,7 @@ The v2 `network_set` tables are no longer the storage behind these endpoints; fo
 | `PUT /v2/networkset/{id}` | **Live** | Renames/redescribes the folder, preserving its parent. An omitted `description` is left unchanged (the legacy endpoint cleared it) — send `""` to clear. 401 if the set belongs to someone else, 404 if it is in the trash |
 | `DELETE /v2/networkset/{id}` | **Live** | Trashes the folder **and everything in it**; recoverable via `POST /v3/files/trash/restore`. `403`, deleting nothing, while a network owned by another user is parented in the folder |
 | `GET /v2/networkset/{id}` | **Live** | Reads the folder; `networks` is the union of its network-shortcut targets and any networks parented in it |
-| `POST /v2/networkset/{id}/members` | **Live** | Adds each network as a **shortcut**. Every id must be readable by you, or the whole request is rejected |
+| `POST /v2/networkset/{id}/members` | **Live** | Adds each network as a **shortcut** in the folder. You must own the folder or hold `write` on it, as for any item put into a folder; 401 otherwise, and 401 if the set is in the trash. Every id must be readable by you, or the whole request is rejected |
 | `DELETE /v2/networkset/{id}/members` | **Live** | Permanently deletes the member **shortcut**; a network parented *in* the folder is **moved to your home root** instead |
 | `GET /v2/networkset/{id}/accesskey` | **Live** | Returns the **folder's** key. Read-only — it will not create or enable one |
 | `PUT /v2/networkset/{id}/accesskey` | **Live** | Enables/disables the **folder's** key, the same one `POST /v3/files/sharing/share` manages |
@@ -247,10 +255,17 @@ Everything else about these endpoints round-trips. Three *behaviors* are narrowe
 - **`POST /{id}/members` now enforces read access** on every posted network, rejecting the whole
   request if one fails. The legacy documentation always claimed this rule; nothing enforced it.
 
-And one is broader than you may expect: `DELETE /v2/networkset/{id}` deletes the folder's *contents*,
-not just the set header. Networks you moved into the folder go to the trash with it. It is refused
-with `403` while the folder holds a network that belongs to another user, since only a network's owner
-can delete it; shortcuts to other users' networks do not block it.
+And two are broader than you may expect:
+
+- `DELETE /v2/networkset/{id}` deletes the folder's *contents*, not just the set header. Networks
+  you moved into the folder go to the trash with it. It is refused with `403` while the folder holds a
+  network that belongs to another user, since only a network's owner can delete it; shortcuts to
+  other users' networks do not block it.
+- **`POST /{id}/members` accepts anyone who may write into the folder**, not only the set's owner.
+  A set is a folder, so adding a member is creating a shortcut in that folder, and it follows the
+  same rule as `POST /v3/files/shortcuts`: you must own the folder or hold `write` on it. A user
+  you have shared the folder with for `write` can therefore add members, and the shortcuts they add
+  belong to them. The other `/v2/networkset` write endpoints still require the owner.
 
 ### Why still migrate to the v3 endpoints
 
@@ -321,7 +336,7 @@ ancestor chain: the folder it lives in. That is far easier to reason about, audi
 for anything you intend to key-share:
 
 - put the networks **in** the folder you key — `POST /v3/batch/networks/move` for existing
-  networks, or `?folderId=` on v3 network create/update for new ones;
+  networks, or `?folderId=` on v3 network create for new ones;
 - **reuse that folder and its key** to share those networks again, instead of creating another
   keyed folder of shortcuts to them. A network lives in exactly one folder, so that folder is its
   natural share point; handing out the same key to a second audience costs nothing and keeps one

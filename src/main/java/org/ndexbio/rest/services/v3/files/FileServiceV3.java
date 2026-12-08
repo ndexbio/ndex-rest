@@ -338,6 +338,8 @@ public class FileServiceV3 extends NdexService {
                           When copying a network source you don't otherwise have read access to, an optional `accesskey` query parameter authorizes the read when it matches an enabled access key on that network, any ancestor folder in its folder hierarchy, or a folder holding a same-owner shortcut to it. Access keys do not authorize copying a shortcut source.
 
                           To copy a network or shortcut to your home directory, set `targetId` to `null` or omit it entirely from the request body.
+                          To copy into a folder, you must own that folder or hold WRITE on it, granted on the folder itself or inherited from a folder above it.
+                          The folder is checked again when the copy starts writing to the database. If the folder was moved to the trash by then, or your access to it withdrawn, the request answers 401 and creates nothing. From then on the folder cannot be moved to the trash until the copy has finished. Access withdrawn after that point does not stop the copy.
 
                           
                           Database Tables:
@@ -598,7 +600,9 @@ public class FileServiceV3 extends NdexService {
                           Database Tables:
                           - network: Updates owneruuid and owner
                           - user_network_membership: Updates permissions for old and new owners
-                          - shortcut: Creates shortcut for old owner
+                          - shortcut: Creates shortcut for old owner, in the folder the network was in. If the
+                            old owner can no longer write to that folder, the shortcut is created at the top
+                            level of their account instead.
                           
                           Response:
                           - 204 No Content: Success
@@ -649,9 +653,13 @@ public class FileServiceV3 extends NdexService {
 				VisibilityType netVis = networkDao.getNetworkVisibility(networkId);
 				createFileIndex(networkId, newUser, netVis, FileType.NETWORK, false, false);
 
-				// Create shortcut for old owner
+				// Create shortcut for old owner. The network can still be sitting in a shared folder its
+				// owner has since lost WRITE on, and a shortcut is a new item: it goes into that folder
+				// only if they may write there as it is written, and to their top level otherwise, as a
+				// restore from the trash does. The transfer is already committed, so the DAO decides
+				// that under a lock on the folder instead of refusing.
 				UUID shortcutUUID = NdexUUIDFactory.INSTANCE.createNewNDExUUID();
-				shortcutDao.createShortcut(
+				shortcutDao.createShortcutWhereWritable(
 						shortcutUUID,
 						currentUserId,
 						parentId,

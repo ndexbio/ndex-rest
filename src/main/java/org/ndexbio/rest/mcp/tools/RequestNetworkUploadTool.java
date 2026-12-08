@@ -109,7 +109,12 @@ public class RequestNetworkUploadTool {
                 "wants to place the network in a specific folder; provide {waived:true} when network_id " +
                 "is present (folder placement is not applicable for updates) or when creating at root " +
                 "level. Omit or waive to create the network at the root level of the authenticated user's " +
-                "NDEx storage. The folder identifier can be retrieved using the folder listing " +
+                "NDEx storage. The authenticated user must own the folder or hold WRITE permission on " +
+                "it, granted on that folder or inherited from a folder above it. This is checked when " +
+                "the file is posted to the returned upload URL, not when the URL is issued: a folder " +
+                "that fails the check, does not exist, or is in the trash makes that upload fail, and " +
+                "no network is created. The folder " +
+                "identifier can be retrieved using the folder listing " +
                 "functionality before invoking this tool.\n\n" +
                 "Examples: {\"waived\": false, \"parameter\": \"a1b2c3d4-0000-0000-0000-000000000099\"}, " +
                 "{\"waived\": true}")

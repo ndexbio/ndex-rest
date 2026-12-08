@@ -3,6 +3,8 @@ package org.ndexbio.common.networkset;
 import static org.easymock.EasyMock.anyObject;
 import static org.easymock.EasyMock.createMock;
 import static org.easymock.EasyMock.createNiceMock;
+import static org.easymock.EasyMock.createStrictMock;
+import static org.easymock.EasyMock.eq;
 import static org.easymock.EasyMock.expect;
 import static org.easymock.EasyMock.expectLastCall;
 import static org.easymock.EasyMock.replay;
@@ -448,6 +450,7 @@ public class TestNetworkSetFolderServiceImpl {
 		replay(networkDao);
 
 		ShortcutDAO shortcutDao = createMock(ShortcutDAO.class);
+		expect(shortcutDao.lockFolderIfWritable(SET_ID, OWNER_ID)).andReturn(true);
 		// createShortcut has no uniqueness guard, so only the genuinely new member may be created.
 		expect(shortcutDao.createShortcut(anyObject(UUID.class), anyObject(UUID.class), anyObject(UUID.class),
 				anyObject(String.class), anyObject(UUID.class), anyObject(FileType.class))).andReturn(null).once();
@@ -462,6 +465,62 @@ public class TestNetworkSetFolderServiceImpl {
 				.addMembers(SET_ID, OWNER_ID, List.of(NET_A, NET_B));
 
 		assertEquals(1, created.size());
+		verify(shortcutDao);
+	}
+
+	// A set is a folder and a member is a shortcut in it, so adding one follows the rule for putting
+	// an item into a folder (#235): the folder is locked and the caller's write access established
+	// in the transaction that inserts, before the first insert.
+
+	@Test
+	public void addMembersLocksTheSetsFolderBeforeItCreatesAnything() throws Exception {
+		// Not the set's owner: a caller who holds WRITE on the folder. The DAO decides that; what is
+		// pinned here is that the shortcut goes into the set's folder and belongs to the caller.
+		UUID grantee = UUID.randomUUID();
+		FolderDAO folderDao = createNiceMock(FolderDAO.class);
+		expect(folderDao.listItemsInFolder(SET_ID, true, FileType.NETWORK)).andReturn(List.of());
+		replay(folderDao);
+		NetworkDAO networkDao = createNiceMock(NetworkDAO.class);
+		expect(networkDao.getNetworkName(NET_A)).andReturn("Network A").anyTimes();
+		replay(networkDao);
+
+		// Strict: the lock has to be the first call, ahead of the insert.
+		ShortcutDAO shortcutDao = createStrictMock(ShortcutDAO.class);
+		expect(shortcutDao.lockFolderIfWritable(SET_ID, grantee)).andReturn(true);
+		expect(shortcutDao.createShortcut(anyObject(UUID.class), eq(grantee), eq(SET_ID), eq("Network A"),
+				eq(NET_A), eq(FileType.NETWORK))).andReturn(null);
+		shortcutDao.commit();
+		shortcutDao.close();
+		replay(shortcutDao);
+
+		List<UUID> created = new NetworkSetFolderServiceImpl(
+				factoryOf(folderDao, shortcutDao, networkDao), acceptAllTargets())
+				.addMembers(SET_ID, grantee, List.of(NET_A));
+
+		assertEquals(1, created.size());
+		verify(shortcutDao);
+	}
+
+	@Test
+	public void addMembersCreatesNothingWhenTheSetsFolderCannotBeWrittenTo() throws Exception {
+		// What the lock answers when the folder went to the trash, or the caller's access was
+		// withdrawn, after the endpoint's own check had passed.
+		FolderDAO folderDao = createNiceMock(FolderDAO.class);
+		replay(folderDao);
+		NetworkDAO networkDao = createNiceMock(NetworkDAO.class);
+		replay(networkDao);
+
+		// Strict, with no createShortcut and no commit expected: either would fail the test.
+		ShortcutDAO shortcutDao = createStrictMock(ShortcutDAO.class);
+		expect(shortcutDao.lockFolderIfWritable(SET_ID, OWNER_ID)).andReturn(false);
+		shortcutDao.close();
+		replay(shortcutDao);
+
+		NetworkSetFolderServiceImpl service = new NetworkSetFolderServiceImpl(
+				factoryOf(folderDao, shortcutDao, networkDao), acceptAllTargets());
+
+		assertThrows(UnauthorizedOperationException.class,
+				() -> service.addMembers(SET_ID, OWNER_ID, List.of(NET_A)));
 		verify(shortcutDao);
 	}
 

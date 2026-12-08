@@ -77,6 +77,10 @@ public class FolderServiceV3 extends NdexService {
                           Request Body:
                           - name: Required. The name of the folder.
                           - parent: Optional. UUID of the parent folder. If not provided, folder will be created at root level.
+                            You must own the parent folder or hold WRITE on it, granted on the folder itself or inherited
+                            from a folder above it; otherwise the request is refused with 401. A parent that does not
+                            exist or is in the trash is refused the same way, including one moved to the trash while
+                            the request is running.
                           
                           Edge Cases:
                           - Duplicate folder name in same parent: Allowed (folders can have same name)
@@ -99,25 +103,18 @@ public class FolderServiceV3 extends NdexService {
 		}
 		
 		UUID parentUUID = request.getParent();
-		if (parentUUID != null && !parentUUID.toString().isEmpty()) {
-			try (FolderDAO dao = Configuration.getInstance().getDAOFactory().getFolderDAO()) {
-				if (!dao.isFolderOwner(parentUUID, getLoggedInUser().getExternalId())) {
-					// If not owner, check if user has WRITE permission
-					Map<String, String> permissions = dao.getFolderPermissions(parentUUID);
-					String userPermission = permissions.get(getLoggedInUser().getExternalId().toString());
-					if (userPermission == null || !userPermission.equals(Permissions.WRITE.toString())) {
-						throw new UnauthorizedOperationException("User doesn't have write access to the parent folder.");
-					}
-				}
-			}
-		}
-		
+		FolderWriteGuard.requireWritable(parentUUID, getLoggedInUser().getExternalId());
+
 		UUID folderUUID = NdexUUIDFactory.INSTANCE.createNewNDExUUID();
 		VisibilityType visibility = request.getVisibility() != null ? request.getVisibility() : VisibilityType.PRIVATE;
 
 		// create entry in db.
 		NdexObjectUpdateStatus status;
 		try (FolderDAO dao = Configuration.getInstance().getDAOFactory().getFolderDAO()) {
+			// The guard above answered on another connection. The parent can have been moved to the
+			// trash since, and its row is still there for the insert to refer to.
+			if (!dao.lockFolderIfWritable(parentUUID, getLoggedInUser().getExternalId()))
+				throw FolderWriteGuard.denied();
 			status = dao.createFolder(folderUUID, getLoggedInUser().getExternalId(), parentUUID, request.getName(), request.getDescription());
 			if (visibility != VisibilityType.PRIVATE) {
 				dao.setFolderVisibility(folderUUID, visibility);
@@ -325,6 +322,11 @@ public class FolderServiceV3 extends NdexService {
                           Request Body:
                           - name: Optional. New name for the folder. Omit it to leave the name unchanged.
                           - parent: Optional. New parent folder UUID. Omit it to leave the folder where it is.
+                            You must own the new parent folder or hold WRITE on it, granted on the folder itself or
+                            inherited from a folder above it; otherwise the request is refused with 401. A parent
+                            that does not exist or is in the trash is refused the same way, including one moved to
+                            the trash while the request is running. A request that sends the parent the folder is
+                            already in is a rename, not a move: it is not checked, and it writes the name only.
                           
                           Edge Cases:
                           - Moving to descendant folder: Returns 400 Bad Request (would create cycle)
@@ -347,23 +349,30 @@ public class FolderServiceV3 extends NdexService {
 			if ( !dao.isFolderOwner(folderId, userId))
 				throw new UnauthorizedOperationException("Signed in user is not the owner of this folder.");
 
+			// Only a parent that differs from the stored one is a move. A client that renames a folder
+			// and sends its current parent along is not placing anything, and must not be refused
+			// because the owner has since lost WRITE on that parent.
 			UUID parentUUID = request.getParent();
-			if (parentUUID != null && !parentUUID.toString().isEmpty()) {
-				// Check if new parent is a descendant of the current folder
-				if (dao.isDescendantOf(folderId, parentUUID)) {
-					throw new NdexException("Cannot move folder to its descendant (would create cycle).");
-				}
-				
-				if (!dao.isFolderOwner(parentUUID, userId)) {
-					// If not owner, check if user has WRITE permission
-					Map<String, String> permissions = dao.getFolderPermissions(parentUUID);
-					String userPermission = permissions.get(userId.toString());
-					if (userPermission == null || !userPermission.equals(Permissions.WRITE.toString())) {
-						throw new UnauthorizedOperationException("User doesn't have write access to the parent folder.");
+			if (parentUUID != null) {
+				if (parentUUID.equals(dao.getFolder(folderId, userId, null).getParent())) {
+					// Not a move, so the parent is not written at all. Writing back the value just
+					// read would undo a move committed by another request in between, and would put
+					// the folder back under this parent without the checks a move there has to pass.
+					parentUUID = null;
+				} else {
+					// Authorized before the cycle check, so a caller with no access to the destination
+					// learns nothing about where it sits in the tree.
+					FolderWriteGuard.requireWritable(dao, parentUUID, userId);
+					if (!dao.lockFolderIfWritable(parentUUID, userId))
+						throw FolderWriteGuard.denied();
+
+					// Check if new parent is a descendant of the current folder
+					if (dao.isDescendantOf(folderId, parentUUID)) {
+						throw new NdexException("Cannot move folder to its descendant (would create cycle).");
 					}
 				}
 			}
-			
+
 			dao.updateFolder(folderId, request.getName(), parentUUID, userId, request.getDescription());
 			if (request.getVisibility() != null) {
 				dao.setFolderVisibility(folderId, request.getVisibility());

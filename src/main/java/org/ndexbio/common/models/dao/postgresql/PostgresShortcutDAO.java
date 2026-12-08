@@ -67,6 +67,17 @@ public class PostgresShortcutDAO extends NdexDBDAO implements ShortcutDAO {
 		return result;
 	}
 	
+	@Override
+	public boolean lockFolderIfWritable(UUID folderId, UUID userId) throws SQLException {
+		return FolderPlacementLock.lockIfWritable(db, permissionResolver, folderId, userId);
+	}
+
+	@Override
+	public NdexObjectUpdateStatus createShortcutWhereWritable(final UUID shortcutUUID, final UUID ownerId, final UUID preferredParent, final String name, final UUID targetUUID, final FileType targetType) throws SQLException {
+		UUID parent = lockFolderIfWritable(preferredParent, ownerId) ? preferredParent : null;
+		return createShortcut(shortcutUUID, ownerId, parent, name, targetUUID, targetType);
+	}
+
 	/**
 	 * A shortcut holds no permission of its own — per the folder/shortcut specification it "inherits
 	 * permission of what the Shortcut targets".

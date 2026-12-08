@@ -27,6 +27,8 @@ import org.ndexbio.model.object.FileCount;
 import org.ndexbio.model.object.FileItemSummary;
 import org.ndexbio.model.object.FileType;
 import org.ndexbio.model.object.FolderRequest;
+import org.ndexbio.model.object.Permissions;
+import org.ndexbio.model.object.NdexFolder;
 import org.ndexbio.model.object.NdexObjectUpdateStatus;
 import org.ndexbio.model.object.User;
 import org.ndexbio.rest.exceptions.mappers.BadRequestExceptionMapper;
@@ -107,6 +109,7 @@ public class TestFolderServiceV3 {
         status.setUuid(folderId);
 
         FolderDAO mockFolderDAO = createMock(FolderDAO.class);
+        expect(mockFolderDAO.lockFolderIfWritable(null, userId)).andReturn(true);
         expect(mockFolderDAO.createFolder(isA(UUID.class), eq(userId), isNull(), eq("Test Folder"), isNull())).andReturn(status);
         mockFolderDAO.commit();
         expectLastCall();
@@ -671,6 +674,232 @@ public class TestFolderServiceV3 {
         dispatcher.invoke(request, response);
 
         assertEquals(Status.BAD_REQUEST.getStatusCode(), response.getStatus());
+    }
+
+    // ── Write access to the parent folder (issue #235) ──────────────────────────────────────────
+    //
+    // Creating a folder in a parent, or moving one into it, used to look only at the permission rows
+    // stored on that parent. A caller whose WRITE came from a folder above it was refused, although
+    // the same caller could upload or move a network there. The check is now the effective
+    // permission, which is what these cases feed in: the caller never owns the parent.
+
+    private static final UUID PARENT = UUID.fromString("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
+    private static final UUID ELSEWHERE = UUID.fromString("dddddddd-dddd-dddd-dddd-dddddddddddd");
+
+    private static NdexFolder folderIn(UUID parent) {
+        NdexFolder folder = new NdexFolder();
+        folder.setParent(parent);
+        return folder;
+    }
+
+    private UUID signIn() {
+        UUID userId = UUID.randomUUID();
+        User user = new User();
+        user.setExternalId(userId);
+        expect(mockHttpServletRequest.getAttribute("User")).andReturn(user).anyTimes();
+        replay(mockHttpServletRequest);
+        return userId;
+    }
+
+    /** Drives POST /v3/files/folders with a parent the caller does not own. */
+    private void invokeCreateInParent(Permissions effective, boolean expectCreate) throws Exception {
+        UUID userId = signIn();
+
+        FolderDAO guardDAO = createMock(FolderDAO.class);
+        expect(guardDAO.isFolderOwner(PARENT, userId)).andReturn(false);
+        expect(guardDAO.getEffectivePermission(PARENT, userId)).andReturn(effective);
+        guardDAO.close();
+        expectLastCall();
+        replay(guardDAO);
+
+        // A request the first check lets in opens the writing transaction, which locks the parent
+        // and asks again before the insert. That second answer is expectCreate: false stands for a
+        // parent moved to the trash, or closed to the caller, between the two.
+        boolean reachesTheWrite = effective == Permissions.WRITE;
+        FolderDAO createDAO = createMock(FolderDAO.class);
+        if (reachesTheWrite) {
+            expect(createDAO.lockFolderIfWritable(PARENT, userId)).andReturn(expectCreate);
+            if (expectCreate) {
+                NdexObjectUpdateStatus status = new NdexObjectUpdateStatus();
+                status.setUuid(UUID.randomUUID());
+                expect(createDAO.createFolder(isA(UUID.class), eq(userId), eq(PARENT), eq("Sub"), isNull())).andReturn(status);
+                createDAO.commit();
+                expectLastCall();
+            }
+            createDAO.close();
+            expectLastCall();
+        }
+        replay(createDAO);   // strict: a refused request must create nothing
+
+        DAOFactory daoFactory = createMock(DAOFactory.class);
+        expect(daoFactory.getFolderDAO()).andReturn(guardDAO);
+        if (reachesTheWrite)
+            expect(daoFactory.getFolderDAO()).andReturn(createDAO);
+        replay(daoFactory);
+        Configuration.getInstance().setDAOFactory(daoFactory);
+
+        FolderRequest requestBody = new FolderRequest();
+        requestBody.setName("Sub");
+        requestBody.setParent(PARENT);
+
+        dispatcher.invoke(MockHttpRequest.post("/v3/files/folders/")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(new ObjectMapper().writeValueAsBytes(requestBody)), response);
+
+        verify(guardDAO, createDAO, daoFactory);
+    }
+
+    /** The case that used to be refused: WRITE that reaches the parent only by inheritance. */
+    @Test
+    public void testCreateFolder_effectiveWriteOnParent_permitted() throws Exception {
+        invokeCreateInParent(Permissions.WRITE, true);
+        assertEquals(Status.CREATED.getStatusCode(), response.getStatus());
+    }
+
+    /** The first check passes and the parent is trashed before the insert; its row is still there. */
+    @Test
+    public void testCreateFolder_parentTrashedBeforeTheInsert_rejectedAndCreatesNothing() throws Exception {
+        invokeCreateInParent(Permissions.WRITE, false);
+        assertEquals(Status.UNAUTHORIZED.getStatusCode(), response.getStatus());
+    }
+
+    @Test
+    public void testCreateFolder_readGranteeOnParent_rejectedAndCreatesNothing() throws Exception {
+        invokeCreateInParent(Permissions.READ, false);
+        assertEquals(Status.UNAUTHORIZED.getStatusCode(), response.getStatus());
+    }
+
+    @Test
+    public void testCreateFolder_noPermissionOnParent_rejectedAndCreatesNothing() throws Exception {
+        invokeCreateInParent(null, false);
+        assertEquals(Status.UNAUTHORIZED.getStatusCode(), response.getStatus());
+    }
+
+    /** Drives PUT /v3/files/folders/{id} moving a folder the caller owns into a parent they do not. */
+    private void invokeMoveIntoParent(Permissions effective, boolean expectMove) throws Exception {
+        UUID userId = signIn();
+        UUID folderId = UUID.randomUUID();
+
+        // Strict, and with no isDescendantOf expectation on a refusal: the destination is authorized
+        // before the cycle check, so a refused caller learns nothing about where it sits in the tree.
+        FolderDAO folderDAO = createMock(FolderDAO.class);
+        expect(folderDAO.isFolderOwner(folderId, userId)).andReturn(true);
+        expect(folderDAO.getFolder(folderId, userId, null)).andReturn(folderIn(ELSEWHERE));
+        expect(folderDAO.isFolderOwner(PARENT, userId)).andReturn(false);
+        expect(folderDAO.getEffectivePermission(PARENT, userId)).andReturn(effective);
+        // Past the first check, the destination is locked and asked about again before the write.
+        // That second answer is expectMove: false stands for a destination trashed in between.
+        if (effective == Permissions.WRITE)
+            expect(folderDAO.lockFolderIfWritable(PARENT, userId)).andReturn(expectMove);
+        if (expectMove) {
+            expect(folderDAO.isDescendantOf(folderId, PARENT)).andReturn(false);
+            folderDAO.updateFolder(eq(folderId), isNull(), eq(PARENT), eq(userId), isNull());
+            expectLastCall();
+            folderDAO.commit();
+            expectLastCall();
+            expect(folderDAO.getFolderVisibility(folderId)).andReturn(VisibilityType.PRIVATE);
+        }
+        folderDAO.close();
+        expectLastCall();
+        replay(folderDAO);
+
+        DAOFactory daoFactory = createMock(DAOFactory.class);
+        expect(daoFactory.getFolderDAO()).andReturn(folderDAO);
+        replay(daoFactory);
+        Configuration.getInstance().setDAOFactory(daoFactory);
+
+        FolderRequest requestBody = new FolderRequest();
+        requestBody.setParent(PARENT);
+
+        dispatcher.invoke(MockHttpRequest.put("/v3/files/folders/" + folderId)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(new ObjectMapper().writeValueAsBytes(requestBody)), response);
+
+        verify(folderDAO, daoFactory);
+    }
+
+    /** The case that used to be refused: WRITE that reaches the new parent only by inheritance. */
+    @Test
+    public void testMoveFolder_effectiveWriteOnNewParent_permitted() throws Exception {
+        invokeMoveIntoParent(Permissions.WRITE, true);
+        assertEquals(Status.NO_CONTENT.getStatusCode(), response.getStatus());
+    }
+
+    /** The first check passes and the new parent is trashed before the move is written. */
+    @Test
+    public void testMoveFolder_newParentTrashedBeforeTheWrite_rejectedAndMovesNothing() throws Exception {
+        invokeMoveIntoParent(Permissions.WRITE, false);
+        assertEquals(Status.UNAUTHORIZED.getStatusCode(), response.getStatus());
+    }
+
+    @Test
+    public void testMoveFolder_readGranteeOnNewParent_rejectedAndMovesNothing() throws Exception {
+        invokeMoveIntoParent(Permissions.READ, false);
+        assertEquals(Status.UNAUTHORIZED.getStatusCode(), response.getStatus());
+    }
+
+    @Test
+    public void testMoveFolder_noPermissionOnNewParent_rejectedAndMovesNothing() throws Exception {
+        invokeMoveIntoParent(null, false);
+        assertEquals(Status.UNAUTHORIZED.getStatusCode(), response.getStatus());
+    }
+
+    // ── Renaming where it already is ────────────────────────────────────────────────────────────
+    //
+    // The check is on a destination. A folder stays inside a shared folder after its owner loses
+    // WRITE there, and the owner can still rename it, whether the request leaves the parent out or
+    // sends back the one the folder is already in.
+
+    /**
+     * Drives PUT /v3/files/folders/{id} renaming a folder that sits in {@link #PARENT}. The DAO is a
+     * strict mock with no expectation about the parent folder, so a rename that checks access to it,
+     * or runs the cycle check for a move that is not happening, fails.
+     */
+    private void invokeRenameInPlace(boolean sendParent) throws Exception {
+        UUID userId = signIn();
+        UUID folderId = UUID.randomUUID();
+
+        FolderDAO folderDAO = createMock(FolderDAO.class);
+        expect(folderDAO.isFolderOwner(folderId, userId)).andReturn(true);
+        if (sendParent)
+            expect(folderDAO.getFolder(folderId, userId, null)).andReturn(folderIn(PARENT));
+        // The parent is never written, even when the request names it: writing back the value that
+        // was just read would undo a move another request committed in between.
+        folderDAO.updateFolder(eq(folderId), eq("Renamed"), isNull(), eq(userId), isNull());
+        expectLastCall();
+        folderDAO.commit();
+        expectLastCall();
+        expect(folderDAO.getFolderVisibility(folderId)).andReturn(VisibilityType.PRIVATE);
+        folderDAO.close();
+        expectLastCall();
+        replay(folderDAO);
+
+        DAOFactory daoFactory = createMock(DAOFactory.class);
+        expect(daoFactory.getFolderDAO()).andReturn(folderDAO);
+        replay(daoFactory);
+        Configuration.getInstance().setDAOFactory(daoFactory);
+
+        FolderRequest requestBody = new FolderRequest();
+        requestBody.setName("Renamed");
+        if (sendParent)
+            requestBody.setParent(PARENT);
+
+        dispatcher.invoke(MockHttpRequest.put("/v3/files/folders/" + folderId)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(new ObjectMapper().writeValueAsBytes(requestBody)), response);
+
+        assertEquals(new String(response.getOutput()), Status.NO_CONTENT.getStatusCode(), response.getStatus());
+        verify(folderDAO, daoFactory);
+    }
+
+    @Test
+    public void testRenameFolder_parentOmitted_needsNoAccessToItsParent() throws Exception {
+        invokeRenameInPlace(false);
+    }
+
+    @Test
+    public void testRenameFolder_unchangedParentSent_needsNoAccessToItsParent() throws Exception {
+        invokeRenameInPlace(true);
     }
 
     private static class TestFolderServiceV3NoIndex extends FolderServiceV3 {

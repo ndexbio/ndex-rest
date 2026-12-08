@@ -105,6 +105,63 @@ with no content. The upgrade detaches the ones it can identify.
 - **`DELETE /v3/files/trash/{uuid}` answered `500` for an id that is not in the trash.** It now
 answers `404`, as documented.
 - **Permanently deleting a network that is in a Cytoscape Web workspace failed** with a server error.
+### Changed
+
+- **Every route that puts an item into a folder now checks write access to that folder the same
+way.** You must own the folder or hold WRITE on it, granted on the folder itself or inherited from a
+folder above it. A request that names a folder you cannot write to answers `401` and writes nothing.
+The top level of your own account needs no check. Two operations place an item in a folder the
+request does not name, and fall back to the top level of your account instead of failing: restoring
+from the trash, and the shortcut an ownership transfer leaves behind.
+[#235](https://github.com/ndexbio/ndex-rest/issues/235)
+  - **Shortcuts were not checked at all.** `POST /v3/files/shortcuts`,
+  `PUT /v3/files/shortcuts/{shortcutid}` with a `parent`, and `POST /v3/files/copy` of a shortcut
+  accepted any folder whose UUID the caller knew, including another user's. They now answer `401`
+  for a folder the caller cannot write to. A folder that does not exist or is in the trash answers
+  `401` as well; a `parent` that did not exist used to answer `500`.
+  - **Folders accept inherited WRITE.** `POST /v3/files/folders` and
+  `PUT /v3/files/folders/{folderid}` used to refuse a caller whose WRITE came from a folder above the
+  parent, although the same caller could upload or move a network there.
+  - **Copying a network accepts a WRITE grant.** `POST /v3/files/copy` of a network used to accept
+  only the target folder's owner.
+  - **Adding networks to a v2 network set follows the folder rule.** A network set is a folder, and
+  `POST /v2/networkset/{networksetid}/members` creates a shortcut in it for each network. It used to
+  accept only the set's owner. It now also accepts a caller who holds WRITE on the folder, the same
+  as `POST /v3/files/shortcuts`; the shortcuts belong to the caller. The other
+  `/v2/networkset` write routes still require the owner.
+  - Uploading a network into a folder, moving networks and restoring from the trash already applied
+  this rule.
+  - **The check is on where an item is going, not where it is.** Items that already sit in a folder
+  their owner cannot write to stay where they are, and the owner can still rename them there. A
+  `PUT` that sends back the `parent` the item is already in is a rename, not a move, and is not
+  checked. It writes the name only, so it cannot undo a move made by another request at the same
+  moment.
+  - **The folder is checked again in the transaction that writes into it.** If the folder was moved
+  to the trash, or the caller's access to it withdrawn, between the first check and this one, the
+  request answers `401` and leaves nothing behind. It used to succeed and leave a live item inside
+  the trashed folder. From this check until the request finishes the folder cannot be moved to the
+  trash. Access withdrawn after this check does not stop the request: the item is placed, as it
+  would have been had the request finished a moment earlier. This applies to creating, moving and
+  copying shortcuts, creating and moving folders, moving networks, copying a network, uploading
+  one with `folderId`, and adding networks to a v2 network set. Deleting a folder waits for a
+  request that is writing into it, and then sees the new item.
+  - **Uploading a network into a folder is one transaction.** The network and its folder used to be
+  written separately, so a failure in between left the network at the top level of the account.
+  - **Transferring a network no longer puts a shortcut where the old owner cannot write.**
+  `POST /v3/files/sharing/transfer` leaves the old owner a shortcut in the folder the network was
+  in. If they can no longer write to that folder, or the folder is moved to the trash while the
+  transfer runs, the shortcut is created at the top level of their account instead.
+
+### Fixed
+
+- **A newly built image can again start on data written by a released one.** The image left it to
+  the PostgreSQL packages to create the `postgres` account, so its user id was whatever was free
+  when they were installed. A packaging update changed that id from 101 to 999 with no change on our
+  side, and PostgreSQL in an image built after it could not read an existing data directory: the
+  container stopped at start-up and reported the data as corrupt. The `solr` account would have
+  moved in the same way. Both accounts are now created with fixed ids before any package is
+  installed (`postgres` 101:102, `solr` 999:999), the ids the released images have. No released
+  image is affected; 3.0.9 was built before the packaging update. [#238](https://github.com/ndexbio/ndex-rest/issues/238)
 
 ## [3.0.9] - 2026-10-30
 

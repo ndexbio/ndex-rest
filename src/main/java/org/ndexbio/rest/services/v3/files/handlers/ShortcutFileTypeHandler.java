@@ -14,6 +14,7 @@ import org.ndexbio.model.object.ShortcutRequest;
 import org.ndexbio.model.object.User;
 import org.ndexbio.model.object.network.VisibilityType;
 import org.ndexbio.rest.Configuration;
+import org.ndexbio.rest.services.v3.files.FolderWriteGuard;
 
 /**
  * Handles shortcut-specific operations.
@@ -26,6 +27,8 @@ public class ShortcutFileTypeHandler extends AbstractFileTypeHandler {
         UUID userId = user.getExternalId();
         UUID toPath = request.getTargetId();
 
+        FolderWriteGuard.requireWritable(toPath, userId);
+
         try (ShortcutDAO dao = Configuration.getInstance().getDAOFactory().getShortcutDAO()) {
             NdexShortcut sourceShortcut = dao.getShortcut(fromUUID, userId);
             ShortcutRequest shortcutRequest = new ShortcutRequest();
@@ -33,6 +36,9 @@ public class ShortcutFileTypeHandler extends AbstractFileTypeHandler {
             shortcutRequest.setTarget(sourceShortcut.getTarget());
             shortcutRequest.setParent(toPath);
             shortcutRequest.setTargetType(sourceShortcut.getTargetType());
+
+            if (!dao.lockFolderIfWritable(toPath, userId))
+                throw FolderWriteGuard.denied();
 
             UUID newShortcutUUID = NdexUUIDFactory.INSTANCE.createNewNDExUUID();
             NdexObjectUpdateStatus status = dao.createShortcut(

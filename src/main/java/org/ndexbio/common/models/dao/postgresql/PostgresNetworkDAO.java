@@ -2296,6 +2296,11 @@ public class PostgresNetworkDAO extends NdexDBDAO implements NetworkDAO {
 
 	}
 
+	@Override
+	public boolean lockFolderIfWritable(UUID folderId, UUID userId) throws SQLException {
+		return FolderPlacementLock.lockIfWritable(db, permissionResolver, folderId, userId);
+	}
+
 	/**
 	 * Gets the parent folder UUID for a network.
 	 * @param networkId The UUID of the network
