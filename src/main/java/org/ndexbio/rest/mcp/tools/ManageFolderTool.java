@@ -60,7 +60,8 @@ public class ManageFolderTool {
         "Authentication is always required; returns a 401 Unauthorized error response when the " +
         "caller is not authenticated or does not own the folder. " +
         "Returns an error response if the folder is not found, if a delete of a non-empty folder " +
-        "is attempted without the force option, or if a folder update would create a cycle in the " +
+        "is attempted without the force option, if a forced delete is attempted while the folder " +
+        "contains a network owned by another user, or if a folder update would create a cycle in the " +
         "hierarchy.\n\n" +
         "## Examples\n\n" +
         "Example 1 — Create a new folder at root level:\n" +
@@ -127,13 +128,18 @@ public class ManageFolderTool {
                 List.of("PUBLIC", "PRIVATE", "UNLISTED")))
             .property("force", new McpSchema.InputProperty("boolean",
                 "Optional. When true, deletes the folder and all its contents recursively. " +
+                "Rejected, deleting nothing, while the folder contains a network owned by another " +
+                "user: only a network's owner can delete it. Shortcuts and subfolders owned by " +
+                "other users do not block the delete and are deleted with the folder. " +
                 "When false or omitted, deletion is rejected if the folder is non-empty. " +
                 "Applicable only when mode='delete'. Defaults to false.\n\n" +
                 "Examples: false, true"))
             .property("permanent", new McpSchema.InputProperty("boolean",
                 "Optional. When true, permanently removes the folder record and all descendant " +
                 "records from storage — this cannot be undone. When false or omitted, performs a " +
-                "soft deletion (folder is logically marked deleted, data retained). " +
+                "soft deletion: the folder moves to the owner's trash together with its contents, " +
+                "and can be restored with them until the server's retention period ends " +
+                "(30 days by default). " +
                 "Applicable only when mode='delete'. Defaults to false.\n\n" +
                 "Examples: false, true"))
             .build());

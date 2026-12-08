@@ -243,16 +243,25 @@ public class FolderServiceV3 extends NdexService {
                           - Not folder owner: Returns 403 Forbidden
                           - Non-empty folder without force=true: Returns 400 Bad Request
                           - Already deleted folder: Returns 404 Not Found
-                          
+                          - force=true while the folder tree holds a network owned by another user: Returns 403 Forbidden
+                            and deletes nothing. Only a network's owner can delete it, so the owners must move or delete
+                            those networks first. Shortcuts and subfolders owned by other users do not block the delete;
+                            they are deleted along with the folder.
+
                           Deletion Behavior:
                           - Logical delete (permanent=false):
                             * Sets is_deleted=true
                             * Shows in trash
-                            * Performs a logical delete on all networks, shortcuts, and folders in the folder tree, but does not show them in the trash
+                            * Performs a logical delete on all live networks, shortcuts, and folders in the folder tree, but
+                              does not show them in the trash; they are restored or purged together with this folder
+                            * Leaves alone anything in the folder that is already in the trash: it keeps its own entry
+                              there and is not restored with this folder
                             * Can be restored
                           - Permanent delete (permanent=true):
-                            * Removes from database
+                            * Removes from database, together with the data files of the networks in the folder tree
                             * Removes all permissions on all networks, shortcuts, and folders in the folder tree
+                            * Moves anything in the folder that is already in the trash to its owner's home folder,
+                              where it stays in the trash
                             * Cannot be restored
                             * Requires force=true if folder not empty
                           """
@@ -261,6 +270,7 @@ public class FolderServiceV3 extends NdexService {
             @ApiResponse(responseCode = "204", description = "Folder deleted"),
             @ApiResponse(responseCode = "400", description = "Invalid request"),
             @ApiResponse(responseCode = "401", description = "Unauthorized"),
+            @ApiResponse(responseCode = "403", description = "force=true and the folder tree holds a network owned by another user"),
             @ApiResponse(responseCode = "404", description = "Folder not found")
     })
 	@Produces(MediaType.APPLICATION_JSON)
@@ -285,6 +295,11 @@ public class FolderServiceV3 extends NdexService {
 			dao.commit();
 			if (!deleted.isEmpty()) {
 				NdexServerQueue.INSTANCE.addSystemTask(new SolrTaskDeleteFiles(folderId, deleted));
+			}
+			// A permanent delete removed the network rows for good, so their files go too. A soft
+			// delete keeps them: the networks can still come back from the trash.
+			if (permanent) {
+				deleteNetworkFiles(deleted.networks());
 			}
 
 		}

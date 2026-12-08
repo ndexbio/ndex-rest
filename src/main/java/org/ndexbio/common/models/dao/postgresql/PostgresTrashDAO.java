@@ -4,21 +4,29 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Timestamp;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
-import java.sql.Timestamp;
 
 import org.ndexbio.common.models.dao.DeletedFileIds;
 import org.ndexbio.common.models.dao.FilePermissionResolver;
+import org.ndexbio.common.models.dao.PurgeResult;
+import org.ndexbio.common.models.dao.RestoredFile;
 import org.ndexbio.common.models.dao.TrashDAO;
+import org.ndexbio.common.models.dao.TrashRoot;
+import org.ndexbio.model.exceptions.NdexException;
+import org.ndexbio.model.exceptions.ObjectNotFoundException;
 import org.ndexbio.model.object.FileItemSummary;
 import org.ndexbio.model.object.FileType;
 import org.ndexbio.model.object.Permissions;
 import org.ndexbio.model.object.TrashRestoreRequest;
+import org.ndexbio.model.object.network.VisibilityType;
 
 
 public class PostgresTrashDAO extends NdexDBDAO implements TrashDAO {
@@ -69,15 +77,20 @@ public class PostgresTrashDAO extends NdexDBDAO implements TrashDAO {
     }
 
     /**
-     * List all "trashed" (is_deleted=true) items owned by a specific user.
+     * Lists the trash roots owned by a specific user — the items they deleted directly. Items trashed
+     * along with a folder are not listed; they come and go with that folder.
      * Returns a FileItemSummary list with type = folder|network|shortcut.
+     *
+     * <p>Each summary carries two times, and they mean different things. {@code modificationTime} is
+     * when the item's content last changed, as in every other listing. {@code trashedAt} is when it
+     * was moved to the trash: the date a bin shows, and what the retention period counts from.</p>
      */
     public List<FileItemSummary> listTrashedItemsOfUser(UUID ownerId) throws SQLException {
         List<FileItemSummary> results = new ArrayList<>();
 
         // 1) Folders
         String folderSql = 
-            "SELECT \"UUID\", name, modification_time, updated_by, description FROM folder " +
+            "SELECT \"UUID\", name, modification_time, updated_by, description, trashed_at FROM folder " +
             "WHERE owneruuid=? AND is_deleted=true AND show_in_trash = true";
         try (PreparedStatement pst = db.prepareStatement(folderSql)) {
             pst.setObject(1, ownerId);
@@ -86,10 +99,12 @@ public class PostgresTrashDAO extends NdexDBDAO implements TrashDAO {
 					Map<String, Object> attr = null;
                     attr = new HashMap<>();
                     attr.put("description", rs.getString(5));
-                    results.add(new FileItemSummary(
+                    FileItemSummary summary = new FileItemSummary(
                         (UUID) rs.getObject(1), FileType.FOLDER,
                         rs.getString(2), rs.getTimestamp(3), rs.getString(4),
-                        attr));
+                        attr);
+                    summary.setTrashedAt(rs.getTimestamp(6));
+                    results.add(summary);
                 }
             }
         }
@@ -97,7 +112,7 @@ public class PostgresTrashDAO extends NdexDBDAO implements TrashDAO {
         // 2) Networks
         String networkSql =
             "SELECT \"UUID\", name, modification_time, updated_by, description, edgecount, visibility, " +
-            "ndexdoi, certified FROM network " +
+            "ndexdoi, certified, trashed_at FROM network " +
             "WHERE owneruuid=? AND is_deleted=true AND show_in_trash = true";
         try (PreparedStatement pst = db.prepareStatement(networkSql)) {
             pst.setObject(1, ownerId);
@@ -111,6 +126,7 @@ public class PostgresTrashDAO extends NdexDBDAO implements TrashDAO {
                         rs.getString("name"), rs.getTimestamp("modification_time"),
                         rs.getString("updated_by"),
                         attr);
+                    summary.setTrashedAt(rs.getTimestamp("trashed_at"));
                     summary.setEdges((Integer) rs.getObject("edgecount"));
                     summary.setVisibility(rs.getString("visibility"));
                     // Trashed networks report certification like every other listing. doi comes
@@ -125,7 +141,7 @@ public class PostgresTrashDAO extends NdexDBDAO implements TrashDAO {
 
         // 3) Shortcuts
         String shortcutSql =
-            "SELECT \"UUID\", name, modification_time, updated_by, target_type, target FROM shortcut " +
+            "SELECT \"UUID\", name, modification_time, updated_by, target_type, target, trashed_at FROM shortcut " +
             "WHERE owneruuid=? AND is_deleted=true AND show_in_trash = true";
         try (PreparedStatement pst = db.prepareStatement(shortcutSql)) {
             pst.setObject(1, ownerId);
@@ -137,12 +153,11 @@ public class PostgresTrashDAO extends NdexDBDAO implements TrashDAO {
 					UUID targetId = (UUID) rs.getObject(6);
                     attr.put("target_type", targetType);
 					attr.put("target", targetId);
-                    results.add(
-                        new FileItemSummary(
-        	                    (UUID) rs.getObject(1), FileType.SHORTCUT,
-        	                    rs.getString(2), rs.getTimestamp(3), rs.getString(4), attr
-                        )
-                    );
+                    FileItemSummary summary = new FileItemSummary(
+                            (UUID) rs.getObject(1), FileType.SHORTCUT,
+                            rs.getString(2), rs.getTimestamp(3), rs.getString(4), attr);
+                    summary.setTrashedAt(rs.getTimestamp(7));
+                    results.add(summary);
                 }
             }
         }
@@ -150,185 +165,341 @@ public class PostgresTrashDAO extends NdexDBDAO implements TrashDAO {
         return results;
     }
     
-    @Override
-    public void restoreTrashedItems(UUID userId, TrashRestoreRequest request) throws SQLException {
-        Timestamp t = new Timestamp(System.currentTimeMillis());
-        
-        // Restore folders first
-        if (request.getFolders() != null) {
-            for (UUID folderId : request.getFolders()) {
-                // Check if parent folder exists and is not deleted
-                String checkParentSql = "SELECT parent FROM folder WHERE \"UUID\"=? AND is_deleted=true";
-                UUID parentId = null;
-                try (PreparedStatement pst = db.prepareStatement(checkParentSql)) {
-                    pst.setObject(1, folderId);
-                    try (ResultSet rs = pst.executeQuery()) {
-                        if (rs.next()) {
-                            parentId = (UUID) rs.getObject(1);
-                        }
-                    }
-                }
-                
-                // Restore into the original parent only if the user can write there — inherited write included.
-                boolean restoreToParent = canRestoreInto(parentId, userId);
-                
-                // Restore folder
-                String restoreFolderSql = "UPDATE folder SET is_deleted=false, show_in_trash=false, modification_time=? WHERE \"UUID\"=?";
-                try (PreparedStatement pst = db.prepareStatement(restoreFolderSql)) {
-                    pst.setTimestamp(1, t);
-                    pst.setObject(2, folderId);
-                    pst.executeUpdate();
-                }
-                
-                // If parent doesn't exist or user doesn't have access, move to home
-                if (!restoreToParent) {
-                    String moveToHomeSql = "UPDATE folder SET parent=NULL WHERE \"UUID\"=?";
-                    try (PreparedStatement pst = db.prepareStatement(moveToHomeSql)) {
-                        pst.setObject(1, folderId);
-                        pst.executeUpdate();
-                    }
-                }
-                
-                // Recursively restore contents of this folder
-                restoreFolderContents(folderId, userId, t);
-            }
-        }
-        
-        // Restore networks
-        if (request.getNetworks() != null) {
-            for (UUID networkId : request.getNetworks()) {
-                // Check if parent folder exists and is not deleted
-                String checkParentSql = "SELECT parent FROM network WHERE \"UUID\"=? AND is_deleted=true";
-                UUID parentId = null;
-                try (PreparedStatement pst = db.prepareStatement(checkParentSql)) {
-                    pst.setObject(1, networkId);
-                    try (ResultSet rs = pst.executeQuery()) {
-                        if (rs.next()) {
-                            parentId = (UUID) rs.getObject(1);
-                        }
-                    }
-                }
-                
-                // Restore into the original parent only if the user can write there — inherited write included.
-                boolean restoreToParent = canRestoreInto(parentId, userId);
 
-                // Restore network
-                String restoreNetworkSql = "UPDATE network SET is_deleted=false, show_in_trash=false, modification_time=? WHERE \"UUID\"=?";
-                try (PreparedStatement pst = db.prepareStatement(restoreNetworkSql)) {
-                    pst.setTimestamp(1, t);
-                    pst.setObject(2, networkId);
-                    pst.executeUpdate();
-                }
-                
-                // If parent doesn't exist or user doesn't have access, move to home
-                if (!restoreToParent) {
-                    String moveToHomeSql = "UPDATE network SET parent=NULL WHERE \"UUID\"=?";
-                    try (PreparedStatement pst = db.prepareStatement(moveToHomeSql)) {
-                        pst.setObject(1, networkId);
-                        pst.executeUpdate();
-                    }
-                }
-            }
-        }
-        
-        // Restore shortcuts
-        if (request.getShortcuts() != null) {
-            for (UUID shortcutId : request.getShortcuts()) {
-                // Check if parent folder exists and is not deleted
-                String checkParentSql = "SELECT parent FROM shortcut WHERE \"UUID\"=? AND is_deleted=true";
-                UUID parentId = null;
-                try (PreparedStatement pst = db.prepareStatement(checkParentSql)) {
-                    pst.setObject(1, shortcutId);
-                    try (ResultSet rs = pst.executeQuery()) {
-                        if (rs.next()) {
-                            parentId = (UUID) rs.getObject(1);
-                        }
-                    }
-                }
-                
-                // Restore into the original parent only if the user can write there — inherited write included.
-                // (The previous inline check here bound only 4 of its 5 placeholders, so restoring a
-                // shortcut whose parent still existed raised a JDBC parameter error.)
-                boolean restoreToParent = canRestoreInto(parentId, userId);
+    // ── trash roots and their members ─────────────────────────────────────────────────────────────
+    //
+    // A trash ROOT is an item the user deleted directly: is_deleted = true AND show_in_trash = true.
+    // Forcing the delete of a folder also marks everything live beneath it is_deleted = true while
+    // leaving show_in_trash = false; those rows are the root's MEMBERS. Nothing stores which root a
+    // member belongs to — it is derived by walking parent links down from the root through member
+    // folders. The walk stops at any folder that is itself a root: that folder was trashed on its own
+    // earlier, and it and everything beneath it stay in the bin when the folder above it is restored.
+    //
+    // A root also carries trashed_at, the time it was trashed; a CHECK constraint keeps "is a root"
+    // and "has a trashed_at" the same thing. Members carry none. Neither trashing nor restoring
+    // writes modification_time, on roots or members: an item that has been through the trash still
+    // says when its content last changed.
 
-                // Restore shortcut
-                String restoreShortcutSql = "UPDATE shortcut SET is_deleted=false, show_in_trash=false, modification_time=? WHERE \"UUID\"=?";
-                try (PreparedStatement pst = db.prepareStatement(restoreShortcutSql)) {
-                    pst.setTimestamp(1, t);
-                    pst.setObject(2, shortcutId);
-                    pst.executeUpdate();
-                }
-                
-                // If parent doesn't exist or user doesn't have access, move to home
-                if (!restoreToParent) {
-                    String moveToHomeSql = "UPDATE shortcut SET parent=NULL WHERE \"UUID\"=?";
-                    try (PreparedStatement pst = db.prepareStatement(moveToHomeSql)) {
-                        pst.setObject(1, shortcutId);
-                        pst.executeUpdate();
-                    }
-                }
-            }
+    /** SQL predicate selecting trash roots. */
+    private static final String IS_ROOT = "is_deleted = true AND show_in_trash = true";
+
+    /** SQL predicate selecting rows trashed along with a folder above them. */
+    private static final String IS_MEMBER = "is_deleted = true AND show_in_trash = false";
+
+    private static String tableOf(FileType type) throws SQLException {
+        switch (type) {
+            case FOLDER:   return "folder";
+            case NETWORK:  return "network";
+            case SHORTCUT: return "shortcut";
+            default:       throw new SQLException("Unsupported file type: " + type);
         }
     }
 
+    /** Binds a uuid list as one array parameter, for {@code = ANY(?)}. */
+    private void bindIdArray(PreparedStatement pst, int index, List<UUID> ids) throws SQLException {
+        pst.setArray(index, db.createArrayOf("uuid", ids.toArray(new UUID[0])));
+    }
+
+    private static List<UUID> distinct(List<UUID> ids) {
+        if (ids == null)
+            return List.of();
+        return new ArrayList<>(new LinkedHashSet<>(ids));
+    }
+
+    /** A row an operation touched, before its owner's name is known. */
+    private record TouchedRow(UUID id, FileType type, UUID ownerId, String visibility) {}
+
     /**
-     * Recursively restores all contents of a folder that were deleted with it.
-     * This includes subfolders, networks, and shortcuts.
+     * The folders of the group rooted at {@code rootFolderId}: the root itself, then every member
+     * folder beneath it at any depth. Must be read before the group's flags are changed, since
+     * membership is recognised by those flags.
      */
-    private void restoreFolderContents(UUID folderId, UUID userId, Timestamp t) throws SQLException {
-        // Restore subfolders
-        String getSubfoldersSql = "SELECT \"UUID\" FROM folder WHERE parent=? AND is_deleted=true AND show_in_trash = false";
-        List<UUID> subfolderIds = new ArrayList<>();
-        try (PreparedStatement pst = db.prepareStatement(getSubfoldersSql)) {
-            pst.setObject(1, folderId);
+    private List<UUID> groupFolderIds(UUID rootFolderId) throws SQLException {
+        String sql =
+            "WITH RECURSIVE grp AS (" +
+            "  SELECT \"UUID\" FROM folder WHERE \"UUID\" = ? " +
+            "  UNION " +
+            "  SELECT f.\"UUID\" FROM folder f JOIN grp g ON f.parent = g.\"UUID\" " +
+            "   WHERE f.is_deleted = true AND f.show_in_trash = false" +
+            ") SELECT \"UUID\" FROM grp";
+        List<UUID> ids = new ArrayList<>();
+        try (PreparedStatement pst = db.prepareStatement(sql)) {
+            pst.setObject(1, rootFolderId);
             try (ResultSet rs = pst.executeQuery()) {
                 while (rs.next()) {
-                    subfolderIds.add((UUID) rs.getObject(1));
+                    ids.add((UUID) rs.getObject(1));
                 }
             }
         }
-        
-        // Restore each subfolder and its contents
-        for (UUID subfolderId : subfolderIds) {
-            String restoreFolderSql = "UPDATE folder SET is_deleted=false, modification_time=? WHERE \"UUID\"=? AND show_in_trash = false";
-            try (PreparedStatement pst = db.prepareStatement(restoreFolderSql)) {
-                pst.setTimestamp(1, t);
-                pst.setObject(2, subfolderId);
-                pst.executeUpdate();
+        return ids;
+    }
+
+    /**
+     * The ids among {@code ids} that are NOT trash roots of {@code table} owned by {@code ownerId}.
+     * {@code table} is a literal supplied by this class, never caller input.
+     */
+    private List<UUID> notOwnedRoots(String table, List<UUID> ids, UUID ownerId) throws SQLException {
+        if (ids.isEmpty())
+            return List.of();
+        Set<UUID> found = new HashSet<>();
+        String sql = "SELECT \"UUID\" FROM " + table
+                + " WHERE \"UUID\" = ANY(?) AND owneruuid = ? AND " + IS_ROOT;
+        try (PreparedStatement pst = db.prepareStatement(sql)) {
+            bindIdArray(pst, 1, ids);
+            pst.setObject(2, ownerId);
+            try (ResultSet rs = pst.executeQuery()) {
+                while (rs.next()) {
+                    found.add((UUID) rs.getObject(1));
+                }
             }
-            restoreFolderContents(subfolderId, userId, t);
         }
-        
-        // Restore networks in this folder
-        String restoreNetworksSql = "UPDATE network SET is_deleted=false, modification_time=? WHERE parent=? AND is_deleted=true AND show_in_trash = false";
-        try (PreparedStatement pst = db.prepareStatement(restoreNetworksSql)) {
-            pst.setTimestamp(1, t);
-            pst.setObject(2, folderId);
-            pst.executeUpdate();
+        List<UUID> missing = new ArrayList<>();
+        for (UUID id : ids) {
+            if (!found.contains(id))
+                missing.add(id);
         }
-        
-        // Restore shortcuts in this folder
-        String restoreShortcutsSql = "UPDATE shortcut SET is_deleted=false, modification_time=? WHERE parent=? AND is_deleted=true AND show_in_trash = false";
-        try (PreparedStatement pst = db.prepareStatement(restoreShortcutsSql)) {
-            pst.setTimestamp(1, t);
-            pst.setObject(2, folderId);
-            pst.executeUpdate();
+        return missing;
+    }
+
+    /** Runs a statement ending in {@code RETURNING "UUID", owneruuid, visibility} and collects its rows. */
+    private static void collectTouched(PreparedStatement pst, FileType type, List<TouchedRow> into)
+            throws SQLException {
+        try (ResultSet rs = pst.executeQuery()) {
+            while (rs.next()) {
+                into.add(new TouchedRow((UUID) rs.getObject(1), type, (UUID) rs.getObject(2), rs.getString(3)));
+            }
+        }
+    }
+
+    /** Resolves owner names in one query and produces the entries a re-index needs. */
+    private List<RestoredFile> withOwnerNames(List<TouchedRow> rows) throws SQLException {
+        if (rows.isEmpty())
+            return List.of();
+
+        List<UUID> ownerIds = new ArrayList<>(new LinkedHashSet<>(rows.stream().map(TouchedRow::ownerId).toList()));
+        Map<UUID, String> names = new HashMap<>();
+        try (PreparedStatement pst = db.prepareStatement(
+                "SELECT \"UUID\", user_name FROM ndex_user WHERE \"UUID\" = ANY(?)")) {
+            bindIdArray(pst, 1, ownerIds);
+            try (ResultSet rs = pst.executeQuery()) {
+                while (rs.next()) {
+                    names.put((UUID) rs.getObject(1), rs.getString(2));
+                }
+            }
+        }
+
+        List<RestoredFile> result = new ArrayList<>(rows.size());
+        for (TouchedRow r : rows) {
+            result.add(new RestoredFile(r.id(), r.type(), r.ownerId(), names.get(r.ownerId()),
+                    parseVisibility(r.visibility())));
+        }
+        return result;
+    }
+
+    /** An absent or unrecognised stored value is treated as the most restrictive visibility. */
+    private static VisibilityType parseVisibility(String stored) {
+        if (stored == null)
+            return VisibilityType.PRIVATE;
+        try {
+            return VisibilityType.valueOf(stored.toUpperCase());
+        } catch (IllegalArgumentException e) {
+            return VisibilityType.PRIVATE;
+        }
+    }
+
+    // ── restore ───────────────────────────────────────────────────────────────────────────────────
+
+    @Override
+    public List<RestoredFile> restoreTrashedItems(UUID userId, TrashRestoreRequest request)
+            throws SQLException, NdexException {
+        List<UUID> folders = distinct(request.getFolders());
+        List<UUID> networks = distinct(request.getNetworks());
+        List<UUID> shortcuts = distinct(request.getShortcuts());
+
+        // Validate everything before changing anything. Restore used to act on whatever id it was
+        // handed: another user's trashed item, a member in the middle of someone's trashed folder,
+        // even a live item — which it then moved to its owner's home, stripping every permission the
+        // item inherited from its folder. Only the caller's own trash roots are restorable.
+        List<UUID> rejected = new ArrayList<>();
+        rejected.addAll(notOwnedRoots("folder", folders, userId));
+        rejected.addAll(notOwnedRoots("network", networks, userId));
+        rejected.addAll(notOwnedRoots("shortcut", shortcuts, userId));
+        if (!rejected.isEmpty()) {
+            throw new ObjectNotFoundException("Not found in your trash: " + rejected
+                    + ". Only items listed by GET /v3/files/trash can be restored; nothing was restored.");
+        }
+
+        List<TouchedRow> restored = new ArrayList<>();
+
+        // Phase 1: bring every group back to life where it sits.
+        for (UUID folderId : folders) {
+            restoreFolderGroup(folderId, restored);
+        }
+        for (UUID networkId : networks) {
+            restoreRootRow("network", FileType.NETWORK, networkId, restored);
+        }
+        for (UUID shortcutId : shortcuts) {
+            restoreRootRow("shortcut", FileType.SHORTCUT, shortcutId, restored);
+        }
+
+        // Phase 2: decide where each root ends up. This runs after phase 1 on purpose, so the answer
+        // does not depend on the order the request listed things in: a root whose original parent is
+        // another root in the same request goes back inside it, because that parent is live by now.
+        for (UUID folderId : folders) {
+            relocateToHomeUnlessWritable("folder", folderId, userId);
+        }
+        for (UUID networkId : networks) {
+            relocateToHomeUnlessWritable("network", networkId, userId);
+        }
+        for (UUID shortcutId : shortcuts) {
+            relocateToHomeUnlessWritable("shortcut", shortcutId, userId);
+        }
+
+        return withOwnerNames(restored);
+    }
+
+    /**
+     * Clears the trash flags and the trash time on one root row. {@code table} is a literal supplied
+     * by this class. {@code modification_time} is not written: restoring an item does not change its
+     * content, and stamping it here would leave a restored item claiming it was modified just now.
+     *
+     * @throws ObjectNotFoundException when the row is no longer a trash root. It was one when the
+     *         request was validated, so something removed it in between — in practice the retention
+     *         sweep, which locks a root before purging it. Failing here keeps the request
+     *         all-or-nothing: the caller's transaction is abandoned rather than reporting success for
+     *         an item that is gone.
+     */
+    private void restoreRootRow(String table, FileType type, UUID rootId, List<TouchedRow> restored)
+            throws SQLException, ObjectNotFoundException {
+        String sql = "UPDATE " + table + " SET is_deleted=false, show_in_trash=false, trashed_at=NULL"
+                + " WHERE \"UUID\"=? AND " + IS_ROOT
+                + " RETURNING \"UUID\", owneruuid, visibility";
+        int before = restored.size();
+        try (PreparedStatement pst = db.prepareStatement(sql)) {
+            pst.setObject(1, rootId);
+            collectTouched(pst, type, restored);
+        }
+        if (restored.size() == before) {
+            throw new ObjectNotFoundException("Not found in your trash: [" + rootId
+                    + "]. It was permanently deleted while this request was running; nothing was restored.");
         }
     }
 
     /**
-     * Permanently deletes all trashed (is_deleted=true) items owned by this user.
+     * Restores a folder root and everything that was trashed along with it. Items inside the folder
+     * that were trashed on their own, before the folder was, are roots of their own and stay in the
+     * bin.
      */
-    
-    /**
-     * Ids of the trashed rows in {@code table} owned by {@code ownerId}. Captured before the deletes
-     * below so the caller can clear the corresponding Solr docs; {@code table} is a literal supplied
-     * by this class, never caller input.
-     */
-    private List<UUID> selectTrashedIdsOf(String table, UUID ownerId) throws SQLException {
-        List<UUID> ids = new ArrayList<>();
-        String sql = "SELECT \"UUID\" FROM " + table + " WHERE owneruuid=? AND is_deleted=true";
+    private void restoreFolderGroup(UUID rootId, List<TouchedRow> restored)
+            throws SQLException, ObjectNotFoundException {
+        // Read the group before any flag changes: members are recognised by their flags.
+        List<UUID> group = groupFolderIds(rootId);
+
+        restoreRootRow("folder", FileType.FOLDER, rootId, restored);
+
+        // Members come back exactly as they went: only the flag changes.
+        String memberFolders = "UPDATE folder SET is_deleted=false"
+                + " WHERE \"UUID\" = ANY(?) AND " + IS_MEMBER
+                + " RETURNING \"UUID\", owneruuid, visibility";
+        try (PreparedStatement pst = db.prepareStatement(memberFolders)) {
+            bindIdArray(pst, 1, group);
+            collectTouched(pst, FileType.FOLDER, restored);
+        }
+
+        restoreMembersIn("network", FileType.NETWORK, group, restored);
+        restoreMembersIn("shortcut", FileType.SHORTCUT, group, restored);
+    }
+
+    private void restoreMembersIn(String table, FileType type, List<UUID> group,
+            List<TouchedRow> restored) throws SQLException {
+        String sql = "UPDATE " + table + " SET is_deleted=false"
+                + " WHERE parent = ANY(?) AND " + IS_MEMBER
+                + " RETURNING \"UUID\", owneruuid, visibility";
         try (PreparedStatement pst = db.prepareStatement(sql)) {
+            bindIdArray(pst, 1, group);
+            collectTouched(pst, type, restored);
+        }
+    }
+
+    /**
+     * Leaves a restored root in its original parent when that folder is live and the user can write to
+     * it, and otherwise moves it to the user's home. {@code table} is a literal supplied by this class.
+     */
+    private void relocateToHomeUnlessWritable(String table, UUID rootId, UUID userId) throws SQLException {
+        UUID parentId = null;
+        try (PreparedStatement pst = db.prepareStatement(
+                "SELECT parent FROM " + table + " WHERE \"UUID\"=?")) {
+            pst.setObject(1, rootId);
+            try (ResultSet rs = pst.executeQuery()) {
+                if (rs.next()) {
+                    parentId = (UUID) rs.getObject(1);
+                }
+            }
+        }
+        if (parentId == null || canRestoreInto(parentId, userId))
+            return;
+
+        try (PreparedStatement pst = db.prepareStatement(
+                "UPDATE " + table + " SET parent=NULL WHERE \"UUID\"=?")) {
+            pst.setObject(1, rootId);
+            pst.executeUpdate();
+        }
+    }
+
+    // ── purge ─────────────────────────────────────────────────────────────────────────────────────
+
+    @Override
+    public FileType getTrashRootType(UUID itemId, UUID ownerId) throws SQLException {
+        String sql = "SELECT '" + FileType.FOLDER + "'::text FROM folder WHERE \"UUID\"=? AND owneruuid=? AND " + IS_ROOT
+                + " UNION ALL "
+                + "SELECT '" + FileType.NETWORK + "'::text FROM network WHERE \"UUID\"=? AND owneruuid=? AND " + IS_ROOT
+                + " UNION ALL "
+                + "SELECT '" + FileType.SHORTCUT + "'::text FROM shortcut WHERE \"UUID\"=? AND owneruuid=? AND " + IS_ROOT;
+
+        try (PreparedStatement pst = db.prepareStatement(sql)) {
+            for (int i = 0; i < 3; i++) {
+                pst.setObject(2 * i + 1, itemId);
+                pst.setObject(2 * i + 2, ownerId);
+            }
+            try (ResultSet rs = pst.executeQuery()) {
+                if (rs.next()) {
+                    return FileType.valueOf(rs.getString(1));
+                }
+                return null;
+            }
+        }
+    }
+
+    @Override
+    public PurgeResult permanentlyDeleteTrashedItem(UUID itemId, FileType type, UUID ownerId)
+            throws SQLException, NdexException {
+        // Purge used to check only that the caller was signed in, so anyone who knew the id of a
+        // trashed item could permanently delete it.
+        if (!notOwnedRoots(tableOf(type), List.of(itemId), ownerId).isEmpty()) {
+            throw new ObjectNotFoundException("Item " + itemId + " not found in your trash.");
+        }
+        return purgeRoot(itemId, type, ownerId);
+    }
+
+    @Override
+    public PurgeResult permanentlyDeleteAllTrashedItemsOfUser(UUID ownerId) throws SQLException {
+        // One root at a time through the same routine a single purge uses. Deleting every row with
+        // is_deleted = true, as this used to, also destroyed rows that are soft-deleted without being
+        // in the bin, and failed outright when a trashed folder held a collaborator's subfolder.
+        List<PurgeResult> results = new ArrayList<>();
+        for (FileType type : new FileType[] { FileType.FOLDER, FileType.NETWORK, FileType.SHORTCUT }) {
+            for (UUID rootId : rootIdsOf(tableOf(type), ownerId)) {
+                results.add(purgeRoot(rootId, type, ownerId));
+            }
+        }
+        return PurgeResult.merge(results);
+    }
+
+    /** Ids of the trash roots in {@code table} owned by {@code ownerId}. {@code table} is a literal. */
+    private List<UUID> rootIdsOf(String table, UUID ownerId) throws SQLException {
+        List<UUID> ids = new ArrayList<>();
+        try (PreparedStatement pst = db.prepareStatement(
+                "SELECT \"UUID\" FROM " + table + " WHERE owneruuid=? AND " + IS_ROOT)) {
             pst.setObject(1, ownerId);
             try (ResultSet rs = pst.executeQuery()) {
                 while (rs.next()) {
@@ -339,185 +510,22 @@ public class PostgresTrashDAO extends NdexDBDAO implements TrashDAO {
         return ids;
     }
 
-    @Override
-    public DeletedFileIds permanentlyDeleteAllTrashedItemsOfUser(UUID ownerId) throws SQLException {
-
-        // Capture what is about to be purged, while the rows are still addressable, so the caller can
-        // drop their Solr docs — the index is not touched by the statements below.
-        DeletedFileIds purged = new DeletedFileIds(
-                selectTrashedIdsOf("folder", ownerId),
-                selectTrashedIdsOf("network", ownerId),
-                selectTrashedIdsOf("shortcut", ownerId));
-
-        // 1) Remove membership for networks
-        String deleteNetMembership =
-            "DELETE FROM user_network_membership " +
-            " WHERE network_id IN ( " +
-            "   SELECT \"UUID\" FROM network WHERE owneruuid=? AND is_deleted=true " +
-            " )";
-        try (PreparedStatement pst = db.prepareStatement(deleteNetMembership)) {
-            pst.setObject(1, ownerId);
-            pst.executeUpdate();
-        }
-
-        // 2) Remove networks
-        String deleteNetworks = 
-            "DELETE FROM network WHERE owneruuid=? AND is_deleted=true";
-        try (PreparedStatement pst = db.prepareStatement(deleteNetworks)) {
-            pst.setObject(1, ownerId);
-            pst.executeUpdate();
-        }
-        
-
-        // 3) remove folder_permissions for trashed folders
-        String deleteFolderPermissions =
-            "DELETE FROM folder_permission " +
-            " WHERE folder_id IN (" +
-            "   SELECT \"UUID\" FROM folder WHERE owneruuid=? AND is_deleted=true" +
-            " )";
-        try (PreparedStatement pst = db.prepareStatement(deleteFolderPermissions)) {
-            pst.setObject(1, ownerId);
-            pst.executeUpdate();
-        }
-
-        // 4) remove shortcuts
-        String deleteShortcuts = 
-            "DELETE FROM shortcut WHERE owneruuid=? AND is_deleted=true";
-        try (PreparedStatement pst = db.prepareStatement(deleteShortcuts)) {
-            pst.setObject(1, ownerId);
-            pst.executeUpdate();
-        }
-
-        // 5) remove folders
-        String deleteFolders =
-            "DELETE FROM folder WHERE owneruuid=? AND is_deleted=true";
-        try (PreparedStatement pst = db.prepareStatement(deleteFolders)) {
-            pst.setObject(1, ownerId);
-            pst.executeUpdate();
-        }
-
-        return purged;
-    }
-
-    @Override
-    public DeletedFileIds permanentlyDeleteTrashedItem(UUID itemId, FileType type) throws SQLException {
+    /** Physically removes one trash root, already verified to belong to {@code ownerId}. */
+    private PurgeResult purgeRoot(UUID rootId, FileType type, UUID ownerId) throws SQLException {
         switch (type) {
             case FOLDER:
-                // First get all descendant folders recursively that have show_in_trash=false
-                String getDescendantsSql = 
-                    "WITH RECURSIVE folder_tree AS (" +
-                    "  SELECT \"UUID\" FROM folder WHERE \"UUID\"=? AND is_deleted=true " +
-                    "  UNION ALL " +
-                    "  SELECT f.\"UUID\" FROM folder f " +
-                    "  JOIN folder_tree ft ON f.parent = ft.\"UUID\" " +
-                    "  WHERE f.is_deleted=true AND f.show_in_trash=false" +
-                    ") SELECT \"UUID\" FROM folder_tree";
-                
-                List<UUID> descendantFolders = new ArrayList<>();
-                try (PreparedStatement pst = db.prepareStatement(getDescendantsSql)) {
-                    pst.setObject(1, itemId);
-                    try (ResultSet rs = pst.executeQuery()) {
-                        while (rs.next()) {
-                            descendantFolders.add((UUID) rs.getObject(1));
-                        }
-                    }
-                }
-                // The CTE seeds with itemId, so it comes back as a row too. Drop it here: every statement
-                // below binds itemId explicitly as parameter 1 and the descendants after it, so leaving it
-                // in the list would bind it twice and put it in the IN() list twice.
-                descendantFolders.remove(itemId);
-
-                int totalPlaceholders = 1 + descendantFolders.size(); // 1 for folderId + rest
-                String placeholders = String.join(",", Collections.nCopies(totalPlaceholders, "?"));
-
-                // Capture the child ids about to be purged, before the deletes below, so the caller can
-                // drop their Solr docs. Same tree and same show_in_trash=false predicate as the deletes.
-                List<UUID> purgedNetworks = selectTrashedChildIdsInTree("network", itemId, descendantFolders, placeholders);
-                List<UUID> purgedShortcuts = selectTrashedChildIdsInTree("shortcut", itemId, descendantFolders, placeholders);
-                List<UUID> purgedFolders = new ArrayList<>(1 + descendantFolders.size());
-                purgedFolders.add(itemId);
-                purgedFolders.addAll(descendantFolders);
-
-                // Delete all networks in the folder tree that have show_in_trash=false
-                String deleteNetworksSql = "DELETE FROM network WHERE parent IN (" + placeholders + ") AND show_in_trash=false";
-                try (PreparedStatement pst = db.prepareStatement(deleteNetworksSql)) {
-                    pst.setObject(1, itemId);
-                    for (int i = 0; i < descendantFolders.size(); i++) {
-                        pst.setObject(i + 2, descendantFolders.get(i));
-                    }
-                    pst.executeUpdate();
-                }
-                
-                // Delete all shortcuts in the folder tree that have show_in_trash=false
-                String deleteShortcutsSql = "DELETE FROM shortcut WHERE parent IN (" + placeholders + ") AND show_in_trash=false";
-                try (PreparedStatement pst = db.prepareStatement(deleteShortcutsSql)) {
-                    pst.setObject(1, itemId);
-                    for (int i = 0; i < descendantFolders.size(); i++) {
-                        pst.setObject(i + 2, descendantFolders.get(i));
-                    }
-                    pst.executeUpdate();
-                }
-                
-                // Delete all folder permissions in the folder tree
-                String deleteFolderPermissionsSql = "DELETE FROM folder_permission WHERE folder_id IN (" + placeholders + ")";
-                try (PreparedStatement pst = db.prepareStatement(deleteFolderPermissionsSql)) {
-                    pst.setObject(1, itemId);
-                    for (int i = 0; i < descendantFolders.size(); i++) {
-                        pst.setObject(i + 2, descendantFolders.get(i));
-                    }
-                    pst.executeUpdate();
-                }
-                
-                // Delete all folders in the tree that have show_in_trash=false
-                String deleteFoldersSql = "DELETE FROM folder WHERE \"UUID\" IN (" + placeholders + ") AND show_in_trash=false";
-                try (PreparedStatement pst = db.prepareStatement(deleteFoldersSql)) {
-                    pst.setObject(1, itemId);
-                    for (int i = 0; i < descendantFolders.size(); i++) {
-                        pst.setObject(i + 2, descendantFolders.get(i));
-                    }
-                    pst.executeUpdate();
-                }
-
-                // Finally delete the main folder (itemId) which has show_in_trash=true
-                String deleteMainFolderSql = "DELETE FROM folder WHERE \"UUID\"=? AND is_deleted=true AND show_in_trash=true";
-                try (PreparedStatement pst = db.prepareStatement(deleteMainFolderSql)) {
-                    pst.setObject(1, itemId);
-                    int updated = pst.executeUpdate();
-                    if (updated == 0) {
-                        throw new SQLException("Folder not found in trash or not deleted.");
-                    }
-                }
-                return new DeletedFileIds(purgedFolders, purgedNetworks, purgedShortcuts);
+                return purgeFolderGroup(rootId, ownerId);
 
             case NETWORK:
-                // First delete network memberships
-                String deleteNetMembership = "DELETE FROM user_network_membership WHERE network_id=?";
-                try (PreparedStatement pst = db.prepareStatement(deleteNetMembership)) {
-                    pst.setObject(1, itemId);
-                    pst.executeUpdate();
-                }
-                
-                // Then delete the network
-                String deleteNetwork = "DELETE FROM network WHERE \"UUID\"=? AND is_deleted=true";
-                try (PreparedStatement pst = db.prepareStatement(deleteNetwork)) {
-                    pst.setObject(1, itemId);
-                    int updated = pst.executeUpdate();
-                    if (updated == 0) {
-                        throw new SQLException("Network not found in trash or not deleted.");
-                    }
-                }
-                return new DeletedFileIds(List.of(), List.of(itemId), List.of());
+                deleteNetworkRows(List.of(rootId));
+                return new PurgeResult(new DeletedFileIds(List.of(), List.of(rootId), List.of()), List.of());
 
             case SHORTCUT:
-                String deleteShortcut = "DELETE FROM shortcut WHERE \"UUID\"=? AND is_deleted=true";
-                try (PreparedStatement pst = db.prepareStatement(deleteShortcut)) {
-                    pst.setObject(1, itemId);
-                    int updated = pst.executeUpdate();
-                    if (updated == 0) {
-                        throw new SQLException("Shortcut not found in trash or not deleted.");
-                    }
+                try (PreparedStatement pst = db.prepareStatement("DELETE FROM shortcut WHERE \"UUID\"=?")) {
+                    pst.setObject(1, rootId);
+                    pst.executeUpdate();
                 }
-                return new DeletedFileIds(List.of(), List.of(), List.of(itemId));
+                return new PurgeResult(new DeletedFileIds(List.of(), List.of(), List.of(rootId)), List.of());
 
             default:
                 throw new SQLException("Unsupported file type: " + type);
@@ -525,47 +533,185 @@ public class PostgresTrashDAO extends NdexDBDAO implements TrashDAO {
     }
 
     /**
-     * Ids of the trashed {@code network} or {@code shortcut} rows parented in the folder tree that are
-     * about to be purged — i.e. those carried into the trash with their parent
-     * ({@code show_in_trash=false}) rather than trashed in their own right. Mirrors the delete
-     * statements' predicate and parameter binding exactly. {@code table} is a literal supplied by this
-     * class, never caller input.
+     * Physically removes a folder root and its members.
+     *
+     * <p>Two kinds of row can still point into the group without belonging to it, and neither is the
+     * purger's to destroy:</p>
+     * <ul>
+     * <li>anything inside the folder that was trashed on its own before the folder was. It is a root
+     *     in its own right, so it moves to its owner's home and stays in their bin;</li>
+     * <li>member networks owned by someone other than the folder's owner. They return to their own
+     *     owner's home as live networks.</li>
+     * </ul>
      */
-    private List<UUID> selectTrashedChildIdsInTree(String table, UUID itemId, List<UUID> descendantFolders,
-            String placeholders) throws SQLException {
-        List<UUID> ids = new ArrayList<>();
-        String sql = "SELECT \"UUID\" FROM " + table + " WHERE parent IN (" + placeholders + ") AND show_in_trash=false";
-        try (PreparedStatement pst = db.prepareStatement(sql)) {
-            pst.setObject(1, itemId);
-            for (int i = 0; i < descendantFolders.size(); i++) {
-                pst.setObject(i + 2, descendantFolders.get(i));
+    private PurgeResult purgeFolderGroup(UUID rootId, UUID ownerId) throws SQLException {
+        List<UUID> group = groupFolderIds(rootId);
+
+        // 1. Move out everything parented in the group that is not a member of it. Without this the
+        //    folder delete below fails on the parent foreign key of a separately trashed subfolder or
+        //    shortcut, and leaves a separately trashed network pointing at a folder that is gone.
+        for (String table : new String[] { "folder", "network", "shortcut" }) {
+            String sql = "UPDATE " + table + " SET parent=NULL"
+                    + " WHERE parent = ANY(?) AND (is_deleted = false OR show_in_trash = true)";
+            try (PreparedStatement pst = db.prepareStatement(sql)) {
+                bindIdArray(pst, 1, group);
+                pst.executeUpdate();
             }
+        }
+
+        // 2. Hand member networks that belong to other people back to them, as they were: a member
+        //    has no trashed_at to clear, and its modification_time was never touched.
+        List<TouchedRow> released = new ArrayList<>();
+        String releaseSql = "UPDATE network SET is_deleted=false, parent=NULL"
+                + " WHERE parent = ANY(?) AND " + IS_MEMBER + " AND owneruuid <> ?"
+                + " RETURNING \"UUID\", owneruuid, visibility";
+        try (PreparedStatement pst = db.prepareStatement(releaseSql)) {
+            bindIdArray(pst, 1, group);
+            pst.setObject(2, ownerId);
+            collectTouched(pst, FileType.NETWORK, released);
+        }
+
+        // 3. Members.
+        List<UUID> networkIds = new ArrayList<>();
+        try (PreparedStatement pst = db.prepareStatement(
+                "SELECT \"UUID\" FROM network WHERE parent = ANY(?) AND " + IS_MEMBER)) {
+            bindIdArray(pst, 1, group);
             try (ResultSet rs = pst.executeQuery()) {
                 while (rs.next()) {
-                    ids.add((UUID) rs.getObject(1));
+                    networkIds.add((UUID) rs.getObject(1));
                 }
             }
         }
-        return ids;
+        deleteNetworkRows(networkIds);
+
+        List<UUID> shortcutIds = new ArrayList<>();
+        try (PreparedStatement pst = db.prepareStatement(
+                "DELETE FROM shortcut WHERE parent = ANY(?) AND " + IS_MEMBER + " RETURNING \"UUID\"")) {
+            bindIdArray(pst, 1, group);
+            try (ResultSet rs = pst.executeQuery()) {
+                while (rs.next()) {
+                    shortcutIds.add((UUID) rs.getObject(1));
+                }
+            }
+        }
+
+        // 4. The folders themselves, root included, in one statement so the parent links between them
+        //    are checked only once they are all gone.
+        try (PreparedStatement pst = db.prepareStatement(
+                "DELETE FROM folder_permission WHERE folder_id = ANY(?)")) {
+            bindIdArray(pst, 1, group);
+            pst.executeUpdate();
+        }
+        try (PreparedStatement pst = db.prepareStatement("DELETE FROM folder WHERE \"UUID\" = ANY(?)")) {
+            bindIdArray(pst, 1, group);
+            pst.executeUpdate();
+        }
+
+        return new PurgeResult(new DeletedFileIds(group, networkIds, shortcutIds), withOwnerNames(released));
+    }
+
+    // ── retention ─────────────────────────────────────────────────────────────────────────────────
+
+    /**
+     * Key of the advisory lock that serialises retention sweeps. Arbitrary; it only has to be a
+     * value nothing else in this database uses as an advisory lock key.
+     */
+    static final long RETENTION_SWEEP_LOCK_KEY = 7_242_015_003L;
+
+    @Override
+    public boolean tryLockRetentionSweep() throws SQLException {
+        // Transaction-scoped rather than session-scoped on purpose. Connections come from a pool, so
+        // a session-level lock would outlive this DAO on a connection handed to someone else; this
+        // one is released by the commit or rollback that ends the transaction, however it ends.
+        try (PreparedStatement pst = db.prepareStatement("SELECT pg_try_advisory_xact_lock(?)")) {
+            pst.setLong(1, RETENTION_SWEEP_LOCK_KEY);
+            try (ResultSet rs = pst.executeQuery()) {
+                return rs.next() && rs.getBoolean(1);
+            }
+        }
+    }
+
+    /** One arm per table: the trash roots trashed before the bound timestamp. */
+    private static String expiredRootsSql(String projection) throws SQLException {
+        StringBuilder sb = new StringBuilder();
+        for (FileType type : new FileType[] { FileType.FOLDER, FileType.NETWORK, FileType.SHORTCUT }) {
+            if (sb.length() > 0)
+                sb.append(" UNION ALL ");
+            sb.append("SELECT ").append(projection.replace("{type}", type.toString()))
+              .append(" FROM ").append(tableOf(type))
+              .append(" WHERE ").append(IS_ROOT).append(" AND trashed_at < ?");
+        }
+        return sb.toString();
     }
 
     @Override
-    public FileType getTrashedItemType(UUID itemId) throws SQLException {
-        String sql = "SELECT '" + FileType.FOLDER.toString() + "'::text FROM folder WHERE \"UUID\"=? AND is_deleted=true " +
-                    "UNION ALL " +
-                    "SELECT '" + FileType.NETWORK.toString() + "'::text FROM network WHERE \"UUID\"=? AND is_deleted=true " +
-                    "UNION ALL " +
-                    "SELECT '" + FileType.SHORTCUT.toString() + "'::text FROM shortcut WHERE \"UUID\"=? AND is_deleted=true";
-        
+    public long countExpiredTrashRoots(Timestamp trashedBefore) throws SQLException {
+        String sql = "SELECT count(*) FROM (" + expiredRootsSql("1") + ") expired";
         try (PreparedStatement pst = db.prepareStatement(sql)) {
-            pst.setObject(1, itemId);
-            pst.setObject(2, itemId);
-            pst.setObject(3, itemId);
+            for (int i = 1; i <= 3; i++) {
+                pst.setTimestamp(i, trashedBefore);
+            }
             try (ResultSet rs = pst.executeQuery()) {
-                if (rs.next()) {
-                    return FileType.valueOf(rs.getString(1));
+                return rs.next() ? rs.getLong(1) : 0;
+            }
+        }
+    }
+
+    @Override
+    public List<TrashRoot> listExpiredTrashRoots(Timestamp trashedBefore, int limit) throws SQLException {
+        // Oldest first, so a backlog larger than one run's limit drains in the order it built up.
+        // The uuid breaks ties so the order is total and successive runs do not shuffle it.
+        String sql = expiredRootsSql("\"UUID\", '{type}'::text, owneruuid, trashed_at")
+                + " ORDER BY 4, 1 LIMIT ?";
+        List<TrashRoot> roots = new ArrayList<>();
+        try (PreparedStatement pst = db.prepareStatement(sql)) {
+            for (int i = 1; i <= 3; i++) {
+                pst.setTimestamp(i, trashedBefore);
+            }
+            pst.setInt(4, limit);
+            try (ResultSet rs = pst.executeQuery()) {
+                while (rs.next()) {
+                    roots.add(new TrashRoot((UUID) rs.getObject(1), FileType.valueOf(rs.getString(2)),
+                            (UUID) rs.getObject(3)));
                 }
-                return null;
+            }
+        }
+        return roots;
+    }
+
+    @Override
+    public PurgeResult purgeExpiredTrashRoot(TrashRoot root, Timestamp trashedBefore) throws SQLException {
+        // Lock the root and re-check it under the lock. A restore updates this same row first, so
+        // whichever of the two gets here first wins cleanly: if the restore did, this statement
+        // waits for it and then finds the row no longer matches; if this did, the restore waits and
+        // then finds the row gone. The owner is read here as well rather than trusted from the
+        // listing, since it decides which member networks are deleted and which are handed back.
+        UUID ownerId;
+        String sql = "SELECT owneruuid FROM " + tableOf(root.type())
+                + " WHERE \"UUID\"=? AND " + IS_ROOT + " AND trashed_at < ? FOR UPDATE";
+        try (PreparedStatement pst = db.prepareStatement(sql)) {
+            pst.setObject(1, root.id());
+            pst.setTimestamp(2, trashedBefore);
+            try (ResultSet rs = pst.executeQuery()) {
+                if (!rs.next())
+                    return null;
+                ownerId = (UUID) rs.getObject(1);
+            }
+        }
+        return purgeRoot(root.id(), root.type(), ownerId);
+    }
+
+    /** Removes network rows together with the rows in other tables that reference them. */
+    private void deleteNetworkRows(List<UUID> networkIds) throws SQLException {
+        if (networkIds.isEmpty())
+            return;
+        for (String sql : new String[] {
+                "DELETE FROM user_network_membership WHERE network_id = ANY(?)",
+                "DELETE FROM cyweb_workspace_network WHERE network_id = ANY(?)",
+                "DELETE FROM network WHERE \"UUID\" = ANY(?)" }) {
+            try (PreparedStatement pst = db.prepareStatement(sql)) {
+                bindIdArray(pst, 1, networkIds);
+                pst.executeUpdate();
             }
         }
     }

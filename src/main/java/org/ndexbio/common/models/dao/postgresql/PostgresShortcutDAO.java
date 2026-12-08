@@ -270,7 +270,8 @@ public class PostgresShortcutDAO extends NdexDBDAO implements ShortcutDAO {
 				pst.executeUpdate();
 			}
 		} else {
-			String sqlStr = "UPDATE shortcut SET modification_time = ?, is_deleted = true, show_in_trash = true WHERE \"UUID\"=?";
+			// trashed_at, not modification_time, records when: trashing is not a modification.
+			String sqlStr = "UPDATE shortcut SET is_deleted = true, show_in_trash = true, trashed_at = ? WHERE \"UUID\"=?";
 			try (PreparedStatement pst = db.prepareStatement(sqlStr)) {
 				pst.setTimestamp(1, t);
 				pst.setObject(2, shortcutId);

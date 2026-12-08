@@ -23,6 +23,10 @@ helm install ndex oci://registry-1.docker.io/ndexbio/ndex-rest-helm --version <v
 - **Logins.** Keycloak issues its tokens as `http://localhost:8085`, so anything logging in has to
   reach Keycloak at `localhost:8085`. With the default ClusterIP Services, that means running
   `kubectl port-forward svc/ndex-keycloak 8085:8085` alongside `svc/ndex 8080:8080`.
+- **Trash retention.** The chart schedules nothing, so expired trash is not deleted until something
+  runs `kubectl -n <namespace> exec deploy/<release> -- purge-expired-trash.sh` on a schedule
+  (`deploy/ndex` for the release installed above). See
+  ["Trash retention" in the runbook](../RUNBOOK.md#trash-retention).
 - **A plain manifest.** Run `make k8s-yml` from the repository root. It renders this chart with its
   defaults into `dist/k8s-ndex-deployment.yml`, which works with `podman kube play` or `kubectl apply`.
 

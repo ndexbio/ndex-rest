@@ -754,6 +754,10 @@ wait_for_task_queue_drain "the #235 transfers"
 # locks the folders it covers before it reads what they hold. Each case below holds one side open
 # in a psql transaction and sends the other through the API: the request has to wait for the
 # transaction, and then act on what it committed.
+#
+# A transaction that stands in for the trashing of a folder sets trashed_at as the server does. A
+# trash root without one violates folder_trash_root_has_trashed_at (3.1.0), and w_hold discards
+# psql's output, so the only sign would be "never got as far as holding its locks".
 W_HOLD_SECONDS=10
 w_holders() { psql_ndex "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'PgSleep' AND query LIKE '%w235-hold%'"; }
 w_hold() { # sql [sql-after-the-wait] -> returns once a background transaction has run the first and is holding its locks
@@ -785,7 +789,7 @@ W_RACE=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/folders/" '{"name":"write-chec
 [[ -n "${W_RACE}" ]] || api_fail "#235: could not create the folder to trash during a copy"
 W_NETS_BEFORE=$(psql_ndex "SELECT count(*) FROM core.network")
 W_DIRS_BEFORE=$(w_staged_dirs)
-w_hold "UPDATE core.folder SET is_deleted = true, show_in_trash = true WHERE \\\"UUID\\\" = '${W_RACE}'"
+w_hold "UPDATE core.folder SET is_deleted = true, show_in_trash = true, trashed_at = localtimestamp WHERE \\\"UUID\\\" = '${W_RACE}'"
 w_expect "a copy into a folder that is trashed while the copy runs is refused" 401 \
   "${A_AUTH}" POST "${BASE_URL}/v3/files/copy" "{\"fileId\":\"${V3_PUB_UUID}\",\"type\":\"NETWORK\",\"targetId\":\"${W_RACE}\"}"
 w_released "it was refused only once the trashing had committed"
@@ -857,7 +861,7 @@ W_TR=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/folders/" '{"name":"write-check-
 W_TR_NET=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/copy" "{\"fileId\":\"${V3_PUB_UUID}\",\"type\":\"NETWORK\",\"targetId\":\"${W_TR}\"}")
 [[ -n "${W_TR_NET}" ]] || api_fail "#235: could not copy the network to transfer"
 wait_for_task_queue_drain "the #235 network to transfer during a trashing"
-w_hold "UPDATE core.folder SET is_deleted = true, show_in_trash = true WHERE \\\"UUID\\\" = '${W_TR}'"
+w_hold "UPDATE core.folder SET is_deleted = true, show_in_trash = true, trashed_at = localtimestamp WHERE \\\"UUID\\\" = '${W_TR}'"
 w_transfer "a network is transferred while the folder it sits in is being trashed" "${A_AUTH}" "${W_TR_NET}" "${P_UID2}"
 w_released "the shortcut was written only once the trashing had committed"
 w_db_expect "the old owner's shortcut is at their top level, not inside the trashed folder" "top" \
@@ -873,7 +877,7 @@ w_into_folder_being_trashed() { # label auth method url json   (__DEST__ in url 
   local dest rows
   dest=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/folders/" '{"name":"write-check-235-going"}')
   [[ -n "${dest}" ]] || api_fail "#235: could not create a folder to trash ($1)"
-  w_hold "UPDATE core.folder SET is_deleted = true, show_in_trash = true WHERE \\\"UUID\\\" = '${dest}'"
+  w_hold "UPDATE core.folder SET is_deleted = true, show_in_trash = true, trashed_at = localtimestamp WHERE \\\"UUID\\\" = '${dest}'"
   w_expect "$1 a folder that is trashed meanwhile is refused" 401 "$2" "$3" "${4//__DEST__/${dest}}" "${5//__DEST__/${dest}}"
   w_released "it was refused only once the trashing had committed"
   rows=$(w_rows_in "${dest}")
@@ -906,7 +910,7 @@ W_UP=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/folders/" '{"name":"write-check-
 [[ -n "${W_UP}" ]] || api_fail "#235: could not create the folder to trash during an upload"
 W_NETS_BEFORE=$(psql_ndex "SELECT count(*) FROM core.network")
 W_DIRS_BEFORE=$(w_staged_dirs)
-w_hold "UPDATE core.folder SET is_deleted = true, show_in_trash = true WHERE \\\"UUID\\\" = '${W_UP}'"
+w_hold "UPDATE core.folder SET is_deleted = true, show_in_trash = true, trashed_at = localtimestamp WHERE \\\"UUID\\\" = '${W_UP}'"
 W_UP_HTTP=$(curl -s -o /dev/null -w '%{http_code}' -X POST -u "${A_AUTH}" -H 'Content-Type: application/json' \
   --data-binary "@${FIXTURES_DIR}/C. burnetii Network.cx2" "${BASE_URL}/v3/networks?folderId=${W_UP}")
 p_expect "uploading a network into a folder that is trashed meanwhile is refused" "${W_UP_HTTP}" 401
@@ -1072,37 +1076,60 @@ fi
 if [[ -z "${REMOTE_NDEX_URL}" ]]; then
   step "PostgreSQL resilience: corrupt PGDATA + reset_data_when_corrupt=true → wipe+reinit"
 
-  TMP_PG_C=$(mktemp -d /tmp/pg-wipe-XXXX)
-  cp -r "${SCRIPT_DIR}/fixtures/pg-corrupt-state/." "${TMP_PG_C}/"
+  # The corrupt fixture goes into a Docker volume, not a host directory as in the step above. On
+  # Docker Desktop a host directory is mounted through virtiofs, where file ownership is emulated.
+  # The chown that start.sh does after the wipe was not always what initdb saw a moment later, and
+  # initdb stopped with "data directory has wrong ownership". That failed this step about one run in
+  # twelve on macOS with nothing wrong in the container. A volume has real ownership everywhere. The
+  # step above can stay on a host directory: it expects the container to stop before any chown.
+  docker volume rm ndex-it-pg-wipe-data >/dev/null 2>&1 || true
+  docker volume create ndex-it-pg-wipe-data >/dev/null
+  docker run --rm --entrypoint bash \
+    -v "${SCRIPT_DIR}/fixtures/pg-corrupt-state:/fixture:ro" \
+    -v ndex-it-pg-wipe-data:/data \
+    ndexbio/ndex-rest -c 'cp -r /fixture/. /data/'
 
   TMP_RESET_TOML=$(mktemp /tmp/ndex-pg-reset-XXXX.toml)
   printf 'reset_data_when_corrupt = true\n' > "${TMP_RESET_TOML}"
 
   docker run -d --name ndex-pg-wipe-test \
-    -v "${TMP_PG_C}:/apps/postgres/data" \
+    -v ndex-it-pg-wipe-data:/apps/postgres/data \
     -v "${TMP_RESET_TOML}:/tmp/pg-reset-config.toml:ro" \
     ndexbio/ndex-rest --postgres --config /tmp/pg-reset-config.toml
 
-  # Poll pg_isready inside the container (wipe+initdb takes ~10-20s)
+  # Wait for the container's own ready line, and only then ask PostgreSQL (wipe+initdb takes
+  # ~10-20s). pg_isready alone is not enough. Reinitialising runs a temporary server
+  # (init-postgres.sh), and start.sh stops it before supervisord starts the real one. A first
+  # "ready" can therefore come from the temporary server, and a second check a moment later lands
+  # between the two and finds nothing listening. That is what this step used to do, and it failed
+  # about one run in eleven on a container that had recovered correctly. The ready line is printed
+  # only once supervisord reports the real server running.
   PG_WIPE_ELAPSED=0; PG_WIPE_READY=false
-  until docker exec ndex-pg-wipe-test \
-        pg_isready -h 127.0.0.1 -p 5432 -U postgres -q 2>/dev/null; do
+  while :; do
+    # Compared as a string and not piped into grep -q: under pipefail, grep leaving early can make
+    # the pipeline fail on a line that is there.
+    if [[ "$(docker logs ndex-pg-wipe-test 2>&1)" == *"NDEx Deploy Container Ready"* ]] \
+       && docker exec ndex-pg-wipe-test pg_isready -h 127.0.0.1 -p 5432 -U postgres -q 2>/dev/null; then
+      PG_WIPE_READY=true; break
+    fi
     PG_WIPE_RUNNING=$(docker inspect -f '{{.State.Running}}' ndex-pg-wipe-test 2>/dev/null || echo false)
     if [[ "${PG_WIPE_RUNNING}" == "false" || ${PG_WIPE_ELAPSED} -ge 120 ]]; then break; fi
     sleep 3; PG_WIPE_ELAPSED=$((PG_WIPE_ELAPSED + 3))
   done
-  docker exec ndex-pg-wipe-test \
-    pg_isready -h 127.0.0.1 -p 5432 -U postgres -q 2>/dev/null && PG_WIPE_READY=true
 
   PG_WIPE_CORRUPTION=$(docker exec ndex-pg-wipe-test bash -c \
     "cat /apps/postgres/corruption.log 2>/dev/null || echo ''" 2>/dev/null || echo "")
+  # Kept for the failure message: the container is removed next, and its log goes with it.
+  PG_WIPE_LOGS=$(docker logs ndex-pg-wipe-test 2>&1 | tail -40 || true)
   docker rm -fv ndex-pg-wipe-test 2>/dev/null || true
-  rm -rf "${TMP_PG_C}" 2>/dev/null || true  # chown in container transfers ownership; sticky /tmp prevents runner cleanup
+  docker volume rm ndex-it-pg-wipe-data >/dev/null 2>&1 || true
   rm -f "${TMP_RESET_TOML}"
 
   if [[ "${PG_WIPE_READY}" == "true" ]] && echo "${PG_WIPE_CORRUPTION}" | grep -qi 'DATA LOSS\|wiped'; then
     echo -e "  ${GREEN}✓ PASS${NC}: postgres up after wipe+reinit; corruption log confirms DATA LOSS"
   else
+    echo "  Last 40 lines of the container log (waited ${PG_WIPE_ELAPSED}s):"
+    echo "${PG_WIPE_LOGS}"
     api_fail "flag=true: pg_ready=${PG_WIPE_READY}, log='${PG_WIPE_CORRUPTION}'. Expected postgres up + DATA LOSS entry."
   fi
 fi

@@ -25,6 +25,7 @@ import org.ndexbio.model.object.FileCount;
 import org.ndexbio.model.object.FileItemSummary;
 import org.ndexbio.common.models.dao.FilePermissionResolver;
 import org.ndexbio.model.exceptions.ObjectNotFoundException;
+import org.ndexbio.model.exceptions.ForbiddenOperationException;
 import org.ndexbio.model.object.FileType;
 import org.ndexbio.model.object.Permissions;
 
@@ -917,11 +918,13 @@ public class TestPostgresFolderDAO {
     }
 
     @Test
-    public void softForceDeleteReportsTheWholeSubtree() throws SQLException {
-        // Query order: descendants(FOLDER) -> [SUBFOLDER], descendants(SUBFOLDER) -> [], then the
-        // network ids parented in the tree, then the shortcut ids.
+    public void softForceDeleteReportsTheWholeSubtree() throws Exception {
+        // Query order: descendants(FOLDER) -> [SUBFOLDER], descendants(SUBFOLDER) -> [], the check for
+        // other owners' networks -> none, then the network ids parented in the tree, then the
+        // shortcut ids.
         Connection conn = connectionYielding(
                 uuidRows(SUBFOLDER),
+                uuidRows(),
                 uuidRows(),
                 uuidRows(NETWORK),
                 uuidRows(SHORTCUT));
@@ -936,9 +939,10 @@ public class TestPostgresFolderDAO {
     }
 
     @Test
-    public void permanentForceDeleteReportsTheWholeSubtree() throws SQLException {
+    public void permanentForceDeleteReportsTheWholeSubtree() throws Exception {
         Connection conn = connectionYielding(
                 uuidRows(SUBFOLDER),
+                uuidRows(),
                 uuidRows(),
                 uuidRows(NETWORK),
                 uuidRows(SHORTCUT));
@@ -951,13 +955,15 @@ public class TestPostgresFolderDAO {
     }
 
     @Test
-    public void deleteReportsNestedDescendantsAtEveryDepth() throws SQLException {
+    public void deleteReportsNestedDescendantsAtEveryDepth() throws Exception {
         UUID grandchild = UUID.fromString("55555555-5555-5555-5555-555555555555");
         // descendants(FOLDER) -> [SUBFOLDER]; descendants(SUBFOLDER) -> [grandchild];
-        // descendants(grandchild) -> []; then the network and shortcut queries.
+        // descendants(grandchild) -> []; the check for other owners' networks; then the network and
+        // shortcut queries.
         Connection conn = connectionYielding(
                 uuidRows(SUBFOLDER),
                 uuidRows(grandchild),
+                uuidRows(),
                 uuidRows(),
                 uuidRows(),
                 uuidRows());
@@ -968,7 +974,7 @@ public class TestPostgresFolderDAO {
     }
 
     @Test
-    public void nonForceDeleteOfAnEmptyFolderReportsOnlyThatFolder() throws SQLException {
+    public void nonForceDeleteOfAnEmptyFolderReportsOnlyThatFolder() throws Exception {
         // getFolderChildCounts runs three COUNT queries; all zero means empty. Without force there is no
         // traversal, so no descendant ids are collected.
         Connection conn = connectionYielding(countRow(0), countRow(0), countRow(0));
@@ -989,5 +995,155 @@ public class TestPostgresFolderDAO {
         PostgresFolderDAO dao = new PostgresFolderDAO(conn);
         SQLException e = assertThrows(SQLException.class, () -> dao.deleteFolder(FOLDER, false, false));
         assertTrue(e.getMessage().contains("Folder is not empty"));
+    }
+
+    // ── a forced delete does not take other people's networks with it ─────────
+    //
+    // Only a network's owner can delete it — except that forcing the delete of a folder swept up every
+    // network inside, whoever owned it. A collaborator's network vanished from their account with no
+    // entry in their own trash, and the folder's owner could then purge it for good.
+
+    private static final String OTHER_OWNERS_NETWORK_CHECK = "n.owneruuid <> (SELECT owneruuid FROM folder";
+
+    @Test
+    public void forcedDeleteIsRefusedWhenTheTreeHoldsAnotherOwnersNetwork() {
+        for (boolean permanent : new boolean[] { false, true }) {
+            // The check finds a live network in the tree that the folder's owner does not own.
+            FakeJdbc jdbc = new FakeJdbc().rows(OTHER_OWNERS_NETWORK_CHECK, FakeJdbc.row(1));
+
+            ForbiddenOperationException e = assertThrows(ForbiddenOperationException.class,
+                    () -> new PostgresFolderDAO(jdbc.connection()).deleteFolder(FOLDER, true, permanent));
+
+            assertTrue(e.getMessage().contains("networks owned by other users"));
+            assertTrue("permanent=" + permanent + ": nothing may be changed",
+                    jdbc.issued("UPDATE").isEmpty() && jdbc.issued("DELETE").isEmpty());
+        }
+    }
+
+    /**
+     * What blocks the delete is a live network of someone else's. Networks already in the trash are not
+     * touched by this delete, so they do not count; and the comparison is with the owner of the folder
+     * being deleted, which is the only user allowed to delete it.
+     */
+    @Test
+    public void theRefusalCheckLooksAtLiveNetworksAcrossTheWholeTree() throws Exception {
+        FakeJdbc jdbc = new FakeJdbc();
+        new PostgresFolderDAO(jdbc.connection()).deleteFolder(FOLDER, true, false);
+
+        FakeJdbc.Issued check = jdbc.issued(OTHER_OWNERS_NETWORK_CHECK).get(0);
+        assertTrue(check.contains("FROM network n", "n.is_deleted = false"));
+        assertEquals("the tree's folders, then the folder whose owner is the yardstick",
+                List.of((Object) FOLDER, FOLDER), List.copyOf(check.binds().values()));
+        assertTrue("the check must run before anything is written",
+                jdbc.indexOf(OTHER_OWNERS_NETWORK_CHECK) < jdbc.indexOf("UPDATE"));
+    }
+
+    /** Shortcuts and subfolders owned by others do not block a forced delete — only networks do. */
+    @Test
+    public void onlyNetworksAreCheckedForForeignOwnership() throws Exception {
+        FakeJdbc jdbc = new FakeJdbc();
+        new PostgresFolderDAO(jdbc.connection()).deleteFolder(FOLDER, true, false);
+
+        for (FakeJdbc.Issued i : jdbc.issued("owneruuid <>")) {
+            assertTrue("ownership is compared for networks only: " + i.sql(), i.contains("FROM network n"));
+        }
+    }
+
+    /** Without force the folder is empty of live children, so there is nothing to check. */
+    @Test
+    public void unforcedDeleteRunsNoOwnershipCheck() throws Exception {
+        FakeJdbc jdbc = new FakeJdbc();
+        new PostgresFolderDAO(jdbc.connection()).deleteFolder(FOLDER, false, false);
+        assertTrue(jdbc.issued(OTHER_OWNERS_NETWORK_CHECK).isEmpty());
+    }
+
+    // ── a delete claims only what is still live ───────────────────────────────
+
+    /**
+     * A child already in the trash was deleted on its own. The cascade used to re-stamp it — and report
+     * it as affected — because its statements matched every row parented in the tree, live or not.
+     */
+    @Test
+    public void softCascadeLeavesAlreadyTrashedChildrenAlone() throws Exception {
+        FakeJdbc jdbc = new FakeJdbc();
+        new PostgresFolderDAO(jdbc.connection()).deleteFolder(FOLDER, true, false);
+
+        for (String table : new String[] { "network", "shortcut", "folder" }) {
+            List<FakeJdbc.Issued> cascade = jdbc.issued("UPDATE " + table + " SET is_deleted = true", "parent IN (");
+            assertEquals(1, cascade.size());
+            assertTrue(table + " cascade must skip rows that are already deleted",
+                    cascade.get(0).contains("AND is_deleted = false"));
+        }
+        for (String table : new String[] { "network", "shortcut" }) {
+            assertTrue("only live " + table + " rows are reported as affected",
+                    jdbc.issued("SELECT \"UUID\" FROM " + table + " WHERE parent IN (").get(0)
+                            .contains("AND is_deleted = false"));
+        }
+        // The named folder becomes the trash root; nothing else does.
+        assertEquals(1, jdbc.issued("show_in_trash = true").size());
+    }
+
+    /**
+     * Trashing is not modifying. The folder the user named records when it was trashed in trashed_at;
+     * what goes to the trash with it gets no timestamp of any kind, and nothing writes
+     * modification_time. The cascade used to stamp it on every network, shortcut and subfolder in the
+     * tree, so a folder that had been through the trash came back with all its contents "modified".
+     */
+    @Test
+    public void softDeleteRecordsTheTrashTimeOnTheRootOnlyAndNeverModificationTime() throws Exception {
+        for (boolean force : new boolean[] { true, false }) {
+            FakeJdbc jdbc = new FakeJdbc();
+            new PostgresFolderDAO(jdbc.connection()).deleteFolder(FOLDER, force, false);
+
+            for (FakeJdbc.Issued i : jdbc.issued("UPDATE ")) {
+                assertFalse("force=" + force + ": " + i.sql(), i.contains("modification_time"));
+            }
+            List<FakeJdbc.Issued> stamped = jdbc.issued("trashed_at");
+            assertEquals("force=" + force + ": only the trash root has a trash time", 1, stamped.size());
+            assertTrue(stamped.get(0).contains(
+                    "UPDATE folder SET is_deleted = true, show_in_trash = true, trashed_at = ? WHERE \"UUID\"=?"));
+            assertTrue(stamped.get(0).binds().get(1) instanceof Timestamp);
+            assertEquals(FOLDER, stamped.get(0).binds().get(2));
+        }
+    }
+
+    /**
+     * A permanent delete removes the live tree and moves out whatever in it was already trashed. Those
+     * items keep their own entries in the bin; left in place, a trashed subfolder or shortcut would fail
+     * the folder delete on its parent foreign key, and a trashed network would point at nothing.
+     */
+    @Test
+    public void permanentDeleteMovesAlreadyTrashedChildrenOutFirst() throws Exception {
+        for (boolean force : new boolean[] { true, false }) {
+            FakeJdbc jdbc = new FakeJdbc();
+            new PostgresFolderDAO(jdbc.connection()).deleteFolder(FOLDER, force, true);
+
+            int deleteFolders = jdbc.indexOf("DELETE FROM folder WHERE");
+            assertTrue(deleteFolders >= 0);
+            for (String table : new String[] { "folder", "network", "shortcut" }) {
+                int detach = jdbc.indexOf("UPDATE " + table + " SET parent = NULL", "AND is_deleted = true");
+                assertTrue("force=" + force + ": trashed " + table + " children are moved out first",
+                        detach >= 0 && detach < deleteFolders);
+            }
+            for (FakeJdbc.Issued delete : jdbc.issued("DELETE FROM", "WHERE parent IN (")) {
+                assertTrue("only live rows are removed with the tree: " + delete.sql(),
+                        delete.contains("AND is_deleted = false"));
+            }
+        }
+    }
+
+    /** Rows referencing a network — memberships, workspace entries — go before the network does. */
+    @Test
+    public void permanentForceDeleteRemovesRowsThatReferenceTheNetworksFirst() throws Exception {
+        FakeJdbc jdbc = new FakeJdbc()
+                .rows(new String[] { "SELECT \"UUID\" FROM network WHERE parent IN (" }, FakeJdbc.row(NETWORK));
+        new PostgresFolderDAO(jdbc.connection()).deleteFolder(FOLDER, true, true);
+
+        int deleteNetworks = jdbc.indexOf("DELETE FROM network WHERE");
+        for (String dependents : new String[] { "DELETE FROM user_network_membership", "DELETE FROM cyweb_workspace_network" }) {
+            int at = jdbc.indexOf(dependents);
+            assertTrue(dependents + " must precede the network delete", at >= 0 && at < deleteNetworks);
+            assertEquals(NETWORK, jdbc.issued(dependents).get(0).binds().get(1));
+        }
     }
 }

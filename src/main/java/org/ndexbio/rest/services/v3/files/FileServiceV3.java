@@ -9,10 +9,13 @@ import java.util.Map;
 import java.util.ArrayList;
 import java.util.HashMap;
 
+import org.ndexbio.common.models.dao.PurgeResult;
+import org.ndexbio.common.models.dao.RestoredFile;
 import org.ndexbio.common.models.dao.ShortcutDAO;
 import org.ndexbio.common.models.dao.postgresql.UserDAO;
 import org.ndexbio.common.util.NdexUUIDFactory;
 import org.ndexbio.model.exceptions.NdexException;
+import org.ndexbio.model.exceptions.ObjectNotFoundException;
 import org.ndexbio.model.exceptions.UnauthorizedOperationException;
 import org.ndexbio.model.object.CopyRequest;
 import org.ndexbio.model.object.FileCount;
@@ -56,10 +59,8 @@ import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 import jakarta.ws.rs.PathParam;
-import jakarta.ws.rs.NotFoundException;
 import java.sql.SQLException;
 
-import org.ndexbio.common.models.dao.DeletedFileIds;
 import org.ndexbio.common.models.dao.FileDAO;
 import org.ndexbio.common.models.dao.TrashDAO;
 import org.ndexbio.common.models.dao.NetworkDAO;
@@ -114,7 +115,16 @@ public class FileServiceV3 extends NdexService {
     @Operation(
             summary = "List items in my trash",
             description = """
-                          Returns all folders, networks and shortcuts currently in the authenticated user's trash bin.
+                          Returns the folders, networks and shortcuts in the authenticated user's trash bin: the items
+                          the user deleted directly. Items that went to the trash along with a folder are not listed
+                          separately; they are restored or permanently deleted together with that folder.
+
+                          Each item carries two times. modificationTime is when the item's content was last modified,
+                          as in every other listing; moving an item to the trash does not change it. trashedAt is when
+                          the item was moved to the trash, which is what the retention period counts from.
+
+                          Through 3.0.9 this listing reported the time the item was trashed in modificationTime. A
+                          client that showed that value as the deletion date should read trashedAt instead.
                           
                           Database Tables:
                           - folder: Queries where is_deleted=true AND show_in_trash=true
@@ -151,10 +161,24 @@ public class FileServiceV3 extends NdexService {
             summary = "Restore objects from trash",
             description = """
                           Restores the supplied folders / networks / shortcuts from the trash bin back to their original locations.
-                          
-                          When restoring a folder, its children are also restored — but only those with show_in_trash = false. 
-                          Any child item that was deleted before the folder (i.e., has show_in_trash = true) will not be restored and needs to be restored separately.
-                                                    
+
+                          Every id must be an item listed by GET /v3/files/trash for the authenticated user — an item
+                          that user deleted directly. If any id is not, the request fails with 404 and nothing is
+                          restored. That covers an id that does not exist, a live item, an item in another user's
+                          trash, and an item that went to the trash along with a folder (restore the folder instead).
+
+                          When restoring a folder, everything that went to the trash along with it is restored too.
+                          Any item inside it that was deleted on its own before the folder was (it has its own entry
+                          in the trash) is not restored and needs to be restored separately.
+
+                          An item goes back into its original folder when that folder still exists, is not in the
+                          trash, and the user can write to it. Otherwise it is restored to the user's home folder.
+                          Folders being restored in the same request count as existing, so restoring a folder together
+                          with an item that was trashed inside it puts the item back inside.
+
+                          A restored item keeps the modification time it had before it was trashed. Moving an item
+                          to the trash and back does not count as modifying it.
+
                           Database Tables:
                           - folder: Updates is_deleted=false AND show_in_trash=false
                           - network: Updates is_deleted=false AND show_in_trash=false
@@ -163,7 +187,8 @@ public class FileServiceV3 extends NdexService {
                           Response:
                           - 204 No Content: Success
                           - 401 Unauthorized: Not authenticated
-						  - 400 Bad Request: No items to restore
+                          - 400 Bad Request: No items to restore
+                          - 404 Not Found: An id is not in the authenticated user's trash; nothing was restored
                           """
     )
 	public void restoreItemsFromTrash(TrashRestoreRequest request) throws Exception {
@@ -174,44 +199,23 @@ public class FileServiceV3 extends NdexService {
 	    }
 		UUID userId = user.getExternalId();
 
-	    if ((request.getFolders() == null || request.getFolders().isEmpty()) &&
-            (request.getNetworks() == null || request.getNetworks().isEmpty()) &&
-            (request.getShortcuts() == null || request.getShortcuts().isEmpty())) {
+	    if (request == null ||
+            ((request.getFolders() == null || request.getFolders().isEmpty()) &&
+             (request.getNetworks() == null || request.getNetworks().isEmpty()) &&
+             (request.getShortcuts() == null || request.getShortcuts().isEmpty()))) {
 	        throw new BadRequestException("No items to restore.");
 	    }
 
+		List<RestoredFile> restored;
 		try (TrashDAO dao = Configuration.getInstance().getDAOFactory().getTrashDAO()) {
-			dao.restoreTrashedItems(userId, request);
+			restored = dao.restoreTrashedItems(userId, request);
 			dao.commit();
 		}
 
-		if (request.getFolders() != null) {
-			for (UUID folderId : request.getFolders()) {
-				try (FolderDAO dao = Configuration.getInstance().getDAOFactory().getFolderDAO()) {
-					VisibilityType vis = dao.getFolderVisibility(folderId);
-					createFileIndex(folderId, user, vis, FileType.FOLDER, false);
-				}
-			}
-		}
-
-		if (request.getNetworks() != null) {
-			for (UUID networkId : request.getNetworks()) {
-				try (NetworkDAO dao = Configuration.getInstance().getDAOFactory().getNetworkDAO()) {
-					VisibilityType vis = dao.getNetworkVisibility(networkId);
-					createFileIndex(networkId, user, vis, FileType.NETWORK, false);
-				}
-			}
-		}
-
-		if (request.getShortcuts() != null) {
-			for (UUID shortcutId : request.getShortcuts()) {
-				try (ShortcutDAO dao = Configuration.getInstance().getDAOFactory().getShortcutDAO()) {
-					VisibilityType vis = dao.getShortcutVisibility(shortcutId);
-					createFileIndex(shortcutId, user, vis, FileType.SHORTCUT, false);
-				}
-			}
-		}
-
+		// Trashing a folder removed the search documents of everything trashed along with it, so every
+		// member needs one again — not just the ids the request named. Indexing only those left the
+		// contents of a restored folder live in the database and absent from search.
+		reindexRestoredFiles(restored);
 	}
 
 	@DELETE
@@ -219,16 +223,26 @@ public class FileServiceV3 extends NdexService {
     @Operation(
             summary = "Empty my trash bin",
             description = """
-                          Permanently deletes all items in the trash of authenticated user. Deleting a folder will delete all its children. This operation cannot be undone. 
+                          Permanently deletes all items in the trash of authenticated user. Deleting a folder deletes
+                          everything that went to the trash along with it. This operation cannot be undone.
+
+                          Only items in the trash bin are affected. Networks deleted through the v2 API are not in the
+                          bin and are left as they are.
+
+                          An item inside a deleted folder that has its own entry in another user's trash is not deleted:
+                          it moves to that user's home folder and stays in their trash.
                           
                           Database Tables:
-                          - folder: Deletes records where is_deleted=true
-                          - network: Deletes records where is_deleted=true
-                          - shortcut: Deletes records where is_deleted=true
+                          - folder: Deletes the user's trashed folders and the folders trashed along with them
+                          - network: Deletes the user's trashed networks and the networks trashed along with a folder
+                          - shortcut: Deletes the user's trashed shortcuts and the shortcuts trashed along with a folder
                           
                           Related Tables:
                           - folder_permission: Deletes associated permissions
                           - user_network_membership: Deletes associated network permissions 
+                          - cyweb_workspace_network: Deletes the networks' workspace entries
+
+                          The data files of deleted networks are removed as well.
                           
                           Response:
                           - 204 No Content: Success
@@ -241,15 +255,12 @@ public class FileServiceV3 extends NdexService {
 	        throw new UnauthorizedOperationException("You must be logged in to clear your trash.");
 	    }
 
+	    PurgeResult result;
 	    try (TrashDAO dao = Configuration.getInstance().getDAOFactory().getTrashDAO()) {
-	        DeletedFileIds purged = dao.permanentlyDeleteAllTrashedItemsOfUser(userId);
+	        result = dao.permanentlyDeleteAllTrashedItemsOfUser(userId);
 	        dao.commit();
-	        // Purging rows does not touch Solr, so clear the docs of everything removed or they linger
-	        // as unreachable hits forever (nothing will ever re-index over a deleted UUID).
-	        if (!purged.isEmpty()) {
-	            NdexServerQueue.INSTANCE.addSystemTask(new SolrTaskDeleteFiles(userId, purged));
-	        }
 	    }
+	    finishPurge(userId, result);
 
 	    return;
 	}
@@ -261,21 +272,30 @@ public class FileServiceV3 extends NdexService {
         description = """
                       Permanently deletes a specific item (folder, network, or shortcut) from the trash.
 
-                      When deleting a folder, all its children are also permanently deleted if they have show_in_trash = false.
+                      The item must be listed by GET /v3/files/trash for the authenticated user. Anything else
+                      returns 404: an id that does not exist, a live item, an item in another user's trash, or an
+                      item that went to the trash along with a folder.
+
+                      When deleting a folder, everything that went to the trash along with it is permanently deleted
+                      too. An item inside it that has its own entry in the trash is not deleted: it moves to its
+                      owner's home folder and stays in the trash.
                       
                       Database Tables:
-                      - folder: Deletes record where UUID=itemId AND is_deleted=true
-                      - network: Deletes record where UUID=itemId AND is_deleted=true
-                      - shortcut: Deletes record where UUID=itemId AND is_deleted=true
+                      - folder: Deletes the folder and the folders trashed along with it
+                      - network: Deletes the network, or the networks trashed along with the folder
+                      - shortcut: Deletes the shortcut, or the shortcuts trashed along with the folder
                       
                       Related Tables:
                       - folder_permission: Deletes associated permissions
                       - user_network_membership: Deletes associated network permissions
+                      - cyweb_workspace_network: Deletes the networks' workspace entries
+
+                      The data files of deleted networks are removed as well.
                       
                       Response:
                       - 204 No Content: Success
                       - 401 Unauthorized: Not authenticated
-                      - 404 Not Found: Item doesn't exist
+                      - 404 Not Found: The item is not in the authenticated user's trash
                       """
     )
     public void permanentlyDeleteTrashedItem(@PathParam("uuid") final String itemIdStr) throws Exception, NdexException, SQLException {
@@ -286,23 +306,24 @@ public class FileServiceV3 extends NdexService {
 	        throw new UnauthorizedOperationException("You must be logged in to restore items from trash.");
 	    }
 
-        // First get the item type
-        FileType type;
+        PurgeResult result;
         try (TrashDAO dao = Configuration.getInstance().getDAOFactory().getTrashDAO()) {
-            type = dao.getTrashedItemType(itemId);
+            // Only the caller's own trash entries resolve to a type here.
+            FileType type = dao.getTrashRootType(itemId, userId);
             if (type == null) {
-                throw new NotFoundException("Item not found in trash.");
+                // The NDEx exception, not jakarta.ws.rs.NotFoundException: the application's catch-all
+                // mapper turns any exception it has no specific mapper for into a 500, and that one
+                // has none — so this path used to answer 500 for an id that was simply not there.
+                throw new ObjectNotFoundException("Item not found in trash.");
             }
 
             // Permanently delete the item
-            DeletedFileIds purged = dao.permanentlyDeleteTrashedItem(itemId, type);
+            result = dao.permanentlyDeleteTrashedItem(itemId, type, userId);
             dao.commit();
-            // For a folder this cascades to the children trashed alongside it, so clear the Solr docs
-            // of everything purged rather than just the named item.
-            if (!purged.isEmpty()) {
-                NdexServerQueue.INSTANCE.addSystemTask(new SolrTaskDeleteFiles(itemId, purged));
-            }
         }
+        // For a folder this cascades to the children trashed alongside it, so everything purged is
+        // cleaned up rather than just the named item.
+        finishPurge(itemId, result);
     }
 
 	@POST

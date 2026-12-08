@@ -132,6 +132,7 @@ _remove_test_containers() {
   # Named volumes are not removed by `docker rm -v`; they need an explicit call, and a
   # stale one would silently turn the next run's fresh install into an upgrade.
   docker volume rm "${FUNCTIONAL_VOLUME}" 2>/dev/null || true
+  docker volume rm "ndex-it-pg-wipe-data" 2>/dev/null || true
 }
 
 cleanup() {

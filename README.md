@@ -101,6 +101,62 @@ See [SolrIndexBuilder-CLI.md](SolrIndexBuilder-CLI.md) for classpath and configu
 
 ---
 
+## Admin: Trash Retention (`/v3/admin/trash/purge-expired`)
+
+Folders, networks and shortcuts deleted through the v3 API go to their owner's trash, where they can be restored. Trash retention permanently deletes what has been in the trash longer than a set number of days: the item, everything that went to the trash with it, and the network files on disk.
+
+> **The server never runs retention by itself.** A scheduled job on the server has to ask for each sweep. Until one is set up, trash is kept until its owner empties it, and keeps counting against their storage.
+
+### Set it up
+
+1. **Choose the window.** `TrashRetentionDays` in `ndex.properties`. It is 30 days when the property is absent; `0` or a negative number switches retention off. It must be a whole number: with any other value every sweep fails until it is corrected. Restart NDEx after changing it.
+2. **Allow the server to call itself.** `ALLOWED_ADMIN_HOSTS` in `ndex.properties` must include `localhost`. The default Docker image has it.
+3. **Look before the first run.** The first sweep deletes everything already older than the window. A dry run reports how much that is and deletes nothing:
+   ```bash
+   docker exec ndex purge-expired-trash.sh --dry-run
+   ```
+   `expiredRoots` in the output is the number of expired trash entries. `wouldPurgeRoots` is how many of them one real run would delete: the same number, unless there are more than the limit of 500.
+4. **Schedule the nightly job** with cron on the machine NDEx runs on:
+   ```
+   15 3 * * *  docker exec ndex purge-expired-trash.sh >> /var/log/ndex-trash-retention.log 2>&1
+   ```
+
+`purge-expired-trash.sh` is in the image at `/usr/local/bin/` and in the source tree at [`docker/scripts/`](docker/scripts/purge-expired-trash.sh). It makes one call to the server, prints the server's summary, and exits non-zero if the call was refused or anything could not be deleted, so cron reports the failure. For NDEx installed outside a container, on Kubernetes, and for how to read the log, see ["Trash retention" in the runbook](docker/RUNBOOK.md#trash-retention).
+
+### How to invoke it by hand
+
+```
+POST /v3/admin/trash/purge-expired
+NDEx-Admin-Key: <base64 of NdexSystemUserPassword>
+```
+
+The admin key is `NdexSystemUserPassword` from `ndex.properties`, base64 encoded. It is the same key `PUT /v3/admin/user` takes. No user sign-in is involved.
+
+**curl example** (a dry run, from the server itself):
+```bash
+KEY=$(grep '^NdexSystemUserPassword=' /apps/ndex/config/ndex.properties | cut -d= -f2- | tr -d '\r\n' | base64 | tr -d '\n')
+curl -X POST -H "NDEx-Admin-Key: ${KEY}" "http://127.0.0.1:8080/v3/admin/trash/purge-expired"
+```
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `dryRun` | `true` | Nothing is deleted unless this is exactly `false`. Any other value is rejected, so a misspelling cannot start a real run. |
+| `olderThanDays` | `TrashRetentionDays` | A longer window for this call only. A shorter one is rejected: a call can keep trash longer than the configured window but never delete it sooner. |
+| `limit` | `500` | The most trash entries to delete in one call. A larger backlog is worked off over successive runs. |
+
+The call must be made **directly to the server, on the server**. It is refused with `403` from a host that is not in `ALLOWED_ADMIN_HOSTS`, and when it arrives through the web proxy (any request carrying `X-Forwarded-For`), even with the right key. A missing or wrong key is `401`.
+
+Returns `200 OK` with a JSON summary (`purgedRoots`, `failedRoots`, `remainingExpiredRoots`, …). Returns `409` if another sweep is already running, and `500` with the same summary if at least one entry could not be deleted.
+
+### What it deletes and what it leaves
+
+- **Deleted:** trash entries of every user whose time in the trash exceeds the window, oldest first, each with everything that went to the trash along with it. The time counted is the time since the item was moved to the trash (`trashed_at`), not since it was last modified.
+- **Left alone:** anything trashed more recently, including an item that was trashed separately inside an expired folder (it moves to its owner's home folder and stays in the trash); an entry its owner restores while the sweep is running; and networks deleted through the v2 API, which are never in the trash.
+
+The design is described under "Trash bin" in [docs/specifications/FOLDER_SHORTCUT_SPECIFICATION.md](docs/specifications/FOLDER_SHORTCUT_SPECIFICATION.md).
+
+---
+
 ## MCP Server
 
 NDEx exposes an [MCP (Model Context Protocol)](https://modelcontextprotocol.io) server at `/mcp/*`, enabling AI agents and LLM clients to interact with NDEx networks and folders through a standardized tool interface.

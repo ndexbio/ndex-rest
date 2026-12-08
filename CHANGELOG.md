@@ -7,8 +7,108 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ndex-rest and its Helm chart (NDEx REST Helm) are versioned and released separately, each under its
 own heading.
 
-## [3.0.10] - Unreleased
+## [3.1.0] - Unreleased
 
+This release is 3.1.0, not 3.0.10 as its development builds were labelled. It adds a feature (trash
+retention) and changes how several requests answer, which under Semantic Versioning is a minor
+release, not a patch. The schema migration is named to match: `schema_update_3.0.5_to_3.1.0.sql`.
+
+### Added
+
+- **Trash retention.** Items that have been in the trash longer than `TrashRetentionDays` (30 days
+unless set in `ndex.properties`; `0` switches it off) can now be permanently deleted without their
+owner asking, by `POST /v3/admin/trash/purge-expired`. It deletes expired trash of every user,
+oldest first, the same way `DELETE /v3/files/trash/{uuid}` does, network files included.
+  - **The server does not run it by itself.** A scheduled job has to call it, normally a nightly cron
+  job running the new `purge-expired-trash.sh`. Until one is set up nothing changes: trash is kept
+  until its owner empties it. See "Trash retention" in [`docker/RUNBOOK.md`](docker/RUNBOOK.md).
+  - **Operators:** the first run deletes everything already older than the window. Run
+  `purge-expired-trash.sh --dry-run` first to see how much that is.
+  - The call needs the admin key in the `NDEx-Admin-Key` header (the base64 encoding of
+  `NdexSystemUserPassword`, the key `PUT /v3/admin/user` takes) and must be made directly to the
+  server from a host in `ALLOWED_ADMIN_HOSTS`. A request that came through the web proxy is refused.
+  - It is a dry run unless called with `dryRun=false`, and it cannot be asked to delete anything
+  younger than `TrashRetentionDays`.
+
+### Changed
+
+- **`POST /v3/files/trash/restore` and `DELETE /v3/files/trash/{uuid}` accept only the caller's own
+trash entries, and answer `404` for anything else.** A trash entry is an item listed by
+`GET /v3/files/trash`: one its owner deleted directly. The `404` covers an id that does not exist, a
+live item, an item in another user's trash, and an item that went to the trash along with a folder —
+restore or delete that folder instead. A restore naming even one such id restores nothing.
+  - Both endpoints previously checked only that the caller was signed in. See Fixed.
+- **`DELETE /v3/files/folders/{folderid}?force=true` is refused with `403` while the folder holds a
+network owned by another user**, with or without `permanent=true`, and deletes nothing. Only a
+network's owner can delete it; a forced folder delete was the one way around that. The owners must
+move or delete those networks first. `DELETE /v2/networkset/{networksetid}` follows the same rule.
+  - Shortcuts and subfolders owned by other users do not block the delete. They go to the trash with
+  the folder and come back with it.
+- **A forced folder delete leaves alone what is already in the trash.** An item inside the folder that
+was deleted on its own keeps its own trash entry and its own timestamp. With `permanent=true` it is
+moved to its owner's home folder, where it stays in the trash, instead of being deleted with the
+folder.
+- **Restoring several items in one request no longer depends on their order.** An item whose original
+folder is restored in the same request goes back inside that folder. It previously went to the home
+folder unless the folder happened to be listed first.
+- **`DELETE /v2/network/{networkid}` detaches the network from its folder.** A network deleted through
+v2 is not in the trash and cannot be restored. See Fixed.
+- **Moving an item to the trash and restoring it no longer changes its modification time.** A
+restored folder, network or shortcut reports the modification time it had before it was deleted, and
+so does everything that went to the trash with a folder. See Fixed.
+- **`GET /v3/files/trash` reports when an item was trashed in a new `trashedAt` field, and
+`modificationTime` there is now the time the item was last modified.** It used to be the time the
+item was moved to the trash. A client that shows `modificationTime` as the deletion date must read
+`trashedAt` instead. `trashedAt` is also what trash retention counts from.
+  - The `ndex-object-model` dependency advances 3.0.6 → 3.0.7, which is what carries the new field.
+- **Operators:** `schema_update_3.0.5_to_3.1.0.sql` adds a `trashed_at` column to `core.folder`,
+`core.network` and `core.shortcut`, with indexes and check constraints, and fills `trashed_at` for
+what is already in the trash. No existing column is changed.
+  - **Container deployments:** it runs on the first start. No action is needed.
+  - **WAR deployments must run it manually**, with the server stopped, before starting the new WAR:
+    ```bash
+    psql -h <host> -U <ndex_user> -d <db> -v ON_ERROR_STOP=1 -f schema_update_3.0.5_to_3.1.0.sql
+    psql -h <host> -U <ndex_user> -d <db> \
+      -c "INSERT INTO core.schema_version (version) VALUES ('3.1.0');"
+    ```
+  - The script and the new server go together. Without the script, 3.1.0 cannot move anything to
+  the trash. Once it has run, 3.0.9 and earlier cannot either.
+
+### Fixed
+
+- **Any signed-in user could restore or permanently delete another user's trashed item** by passing its
+id to `POST /v3/files/trash/restore` or `DELETE /v3/files/trash/{uuid}`.
+- **Restoring a live item moved it to its owner's home folder**, which removed every permission it
+inherited from the folder it was in. Restore did not check that the item was in the trash, or whose it
+was.
+- **A folder's owner could permanently delete networks that collaborators had put in it**, by
+force-deleting the folder and then purging it. The collaborators' networks also disappeared with no
+entry in their own trash.
+- **The contents of a restored folder did not come back to search.** Trashing a folder removes the
+search documents of everything in it, and restore re-indexed only the folder itself. Large networks in
+it also failed node queries. Every restored item is now re-indexed.
+- **Permanently deleting a folder failed when something inside it had been trashed separately.** A
+subfolder or shortcut trashed on its own blocked the delete with a server error, both from the trash
+and with `permanent=true`.
+- **The trash overwrote modification times.** Moving an item to the trash set its modification time
+to that moment, and restoring it set it again, so its real last-modified time was lost. Deleting a
+folder did the same to every folder, network and shortcut inside it. A restored folder and all its
+contents then showed as modified at the time of the restore and moved to the top of listings sorted
+by modification time.
+  - Not recoverable for items already in the trash at upgrade time: their modification time was
+  overwritten when they were deleted.
+- **Network files stayed on disk after a permanent delete** through `DELETE /v3/files/trash`,
+`DELETE /v3/files/trash/{uuid}` or `DELETE /v3/files/folders/{folderid}?permanent=true`.
+- **Emptying the trash deleted rows that were not in it**: every soft-deleted row of the caller's,
+including networks deleted through the v2 API. It also failed when a trashed folder held another
+user's subfolder or shortcut.
+- **Restoring a folder brought back networks that had been deleted through the v2 API**, as networks
+with no content. The upgrade detaches the ones it can identify.
+  - Not fixed for a network that was v2-deleted inside a folder which is itself in the trash at upgrade
+  time; the two cases cannot be told apart. Restoring that folder still brings the network back empty.
+- **`DELETE /v3/files/trash/{uuid}` answered `500` for an id that is not in the trash.** It now
+answers `404`, as documented.
+- **Permanently deleting a network that is in a Cytoscape Web workspace failed** with a server error.
 ### Changed
 
 - **Every route that puts an item into a folder now checks write access to that folder the same

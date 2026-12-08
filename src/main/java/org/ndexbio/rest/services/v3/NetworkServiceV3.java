@@ -828,7 +828,15 @@ public class NetworkServiceV3  extends NdexService {
 		
 		@DELETE
 		@Path("/{networkid}")
-		@Operation(summary = "Delete a Network", description = "Deletes the network specified by networkId. If permanent is true, the network will be permanently deleted. Otherwise, it will be soft deleted.")
+		@Operation(summary = "Delete a Network", description = """
+				Deletes the network specified by networkId. The caller must be the network's owner.
+
+				By default the network is moved to the owner's trash. It is listed by GET /v3/files/trash, can be
+				restored with POST /v3/files/trash/restore, and is removed from search. It is not kept forever: the
+				server permanently deletes trash that is older than its retention period (30 days by default).
+
+				If permanent is true the network is deleted immediately, together with its files. This cannot be undone.
+				""")
 		@Produces("application/json")
 		public void deleteNetwork(
 		    @PathParam("networkid") final String id,

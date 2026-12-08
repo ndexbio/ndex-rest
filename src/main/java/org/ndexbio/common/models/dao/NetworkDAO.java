@@ -37,6 +37,10 @@ public interface NetworkDAO extends AutoCloseable {
     
     void setNetworkFileSizes(UUID networkID, long cxfileSize, long cx2FileSize) throws SQLException, NdexException;
     
+    /**
+     * The v2 delete. Final: the row is kept only as a tombstone, it is detached from its folder, and
+     * it is not put in the trash bin, so nothing can restore it. The caller removes the files.
+     */
     void deleteNetwork(UUID networkId, UUID userId) throws SQLException, NdexException;
     
     UUID getNetworkOwner(UUID networkId) throws SQLException, NdexException;
@@ -154,8 +158,17 @@ public interface NetworkDAO extends AutoCloseable {
      */
     SearchScope resolveSearchScope(UUID userId, Permissions atLeast) throws SQLException;
     
+    /**
+     * The v3 soft delete: moves the network to its owner's trash bin as a trash root, where it can be
+     * restored until trash retention permanently deletes it. Files and permissions are kept, and so
+     * is the modification time: when the network was trashed is recorded in {@code trashed_at}.
+     */
     void deleteNetworkLogical(UUID networkId, UUID userId) throws SQLException, NdexException;
     
+    /**
+     * Physically removes a live network's row and the rows that reference it, bypassing the trash
+     * bin. The caller removes the files.
+     */
     void deleteNetworkPermanently(UUID networkId, UUID userId) throws SQLException, NdexException;
     
     List<FileItemSummary> listSharedNetworks(UUID userId) throws SQLException;

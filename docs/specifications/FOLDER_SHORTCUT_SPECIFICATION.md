@@ -368,19 +368,26 @@ In the API, we will add a new **files** endpoint in NDEx to handle folders and s
   ```
 
 
-* Delete a folder `DELETE /v3/files/folders/<UUID>?permanent=<true|force>&force=<true|false>`
+* Delete a folder `DELETE /v3/files/folders/<UUID>?permanent=<true|false>&force=<true|false>`
   
   Default value for permanent is false which means logical delete  
   Default value for force is false, which means the folder can only be deleted if it is empty. When force is true all networks, shortcuts and
   subfolders in the folder will be deleted.   
   Response: 204 No Content   
+
+  With force=true the delete is refused with `403 Forbidden`, and nothing is deleted, while the
+  folder tree holds a network owned by another user. Shortcuts and subfolders owned by other users
+  do not block the delete. See [Trash bin](#trash-bin).
     
-* Delete a shortcut `DELETE /v3/files/shortcuts/<UUID>?permanent=<true|force>`
+* Delete a shortcut `DELETE /v3/files/shortcuts/<UUID>?permanent=<true|false>`
   
   Default value for permanent is false which means logical delete  
   Response: 204 No Content   
     
 * Restore objects  `POST /v3/files/trash/restore`
+
+  Every id must be an object listed by `GET /v3/files/trash` for the caller. If any id is not, the
+  response is `404 Not Found` and nothing is restored. See [Trash bin](#trash-bin).
   
   Body:
 
@@ -392,6 +399,15 @@ In the API, we will add a new **files** endpoint in NDEx to handle folders and s
 
     }
   ```
+
+* Permanently delete one object in the trash `DELETE /v3/files/trash/<UUID>`
+
+  The object must be listed by `GET /v3/files/trash` for the caller; otherwise `404 Not Found`.  
+  Response: 204 No Content
+
+* Empty the trash `DELETE /v3/files/trash`
+
+  Response: 204 No Content
 
 * Move or rename a folder `PUT /v3/files/folders/<UUID>`
 	  
@@ -695,25 +711,278 @@ V3 endpoints that returns cx2 data should have content type json+cx2
 
 Hide v2/network provenance, samples from swagger and in case add deprecated to swagger docs
 
-### Logically Delete a network
+### Trash bin
 
-The logically deleted objects will be retained for 30 days in the trash bin. Users can recover the network with the retention period. System will automatically remove the network after the retention period. Logically deleted networks still count towards the user's storage limit. Additional parameter permanent=true will force an immediate physical deletion.
+Logically deleted folders, networks and shortcuts go to the trash bin. Their owner can restore
+them or delete them permanently. Logically deleted objects still count towards the user's storage
+limit. Passing `permanent=true` on a delete endpoint bypasses the bin and deletes immediately.
 
-Trash bin is located in this resource category: files/trash
+Trash bin is located in this resource category: `files/trash`
 
-API functions:
+#### Roots and members
 
-List all objects in trash bin
+Two flags on each folder, network and shortcut row describe its place in the trash:
+
+| `is_deleted` | `show_in_trash` | Meaning |
+| :---- | :---- | :---- |
+| false | false | Live. |
+| true | true | A **trash root**: the object its owner deleted. This is what the bin lists. |
+| true | false | A **member**: sent to the trash by the forced delete of a folder above it. |
+
+A root and its members form one group, and the group is the unit of every trash operation: it is
+listed as one entry, restored as one entry and permanently deleted as one entry. Which root a
+member belongs to is not stored. It is found by walking `parent` links down from the root through
+member folders. The walk stops at any folder that is itself a root.
+
+That last rule is what preserves the user's intent. If a user trashes network `N` inside folder `F`
+on Monday and trashes `F` on Tuesday, both are in the bin and `N` is still parented in `F`. `N` is
+a root, not a member of `F`, so restoring `F` leaves `N` in the bin, where it can be restored
+separately.
+
+**Why the root is not stored.** A column naming each member's root (`trash_root_id`) was
+considered and not adopted. `parent` links alone cannot say which of two nested deletions an object
+belongs to, which is the Monday and Tuesday case above. Two rules settle it without a column: a
+forced delete claims only what is still live, and the walk stops at a root. With those the group
+can always be derived from the flags and the `parent` links, so a stored root id would be a second
+copy of the same fact. It would need a backfill for everything already in the trash, and it could
+disagree with the `parent` links it was copied from.
+
+A CHECK constraint on each table enforces that only a deleted row can be a trash root.
+
+#### Trash time
+
+A trash root records when it was trashed in **`trashed_at`**. The column is set when the object
+becomes a root and cleared when it is restored. Nothing else writes it, and members never have
+one: a member is listed, restored, deleted and expired through its root. A CHECK constraint on
+each table enforces that a row has a `trashed_at` exactly when it is a trash root.
+
+`trashed_at` is what the bin shows as an entry's deletion date, reported as `trashedAt`, and what
+[retention](#retention) counts from.
+
+**Trashing and restoring do not change `modification_time`**, on the root or on any member.
+Neither changes an object's content, so an object that has been through the trash still reports
+when it was last modified.
+
+**Why a separate column.** Through 3.0.9 the trash kept its time in `modification_time`: trashing
+stamped it on the root and on every member, and restoring stamped it again. That lost the real
+last-modified time of everything that passed through the trash. Restoring a folder marked the
+folder and all its contents as modified at that moment, which also moved them to the top of every
+listing sorted by modification time. One column cannot hold both "when the content last changed"
+and "when this went to the trash", so the trash time has its own.
+
+Trash roots that were already in the bin at the 3.1.0 upgrade get `trashed_at` from their
+`modification_time`, which is where their trash time was written. Their earlier last-modified
+time was already overwritten and cannot be recovered.
+
+#### Deleting
+
+| Operation | Effect |
+| :---- | :---- |
+| `DELETE /v3/networks/{id}` | The network becomes a root. |
+| `DELETE /v3/files/shortcuts/{id}` | The shortcut becomes a root. |
+| `DELETE /v3/files/folders/{id}` | The folder must have no live children. It becomes a root. |
+| `DELETE /v3/files/folders/{id}?force=true` | The folder becomes a root. Every live folder, network and shortcut beneath it, at any depth, becomes a member. |
+
+Each of these sets `trashed_at` on the root. Members get no timestamp, and no row's
+`modification_time` is written.
+
+A forced delete claims only what is still live. An object inside the folder that is already in the
+trash was deleted on its own: it is left exactly as it is and keeps its own entry in the bin.
+
+**Other people's networks.** Only a network's owner can delete it, and a forced folder delete is
+no exception. A user with `write` on a folder can put their own networks in it; while the folder
+tree holds a live network owned by someone other than the folder's owner, `force=true` is refused
+with `403 Forbidden` and nothing is deleted. This applies to `permanent=true` as well. The owners
+have to move or delete those networks first.
+
+Shortcuts and subfolders owned by other users do not block the delete. A shortcut is a pointer
+and a subfolder holds nothing of its own, so removing them destroys nobody's network. They become
+members of the group and are restored or permanently deleted with the folder. They are not listed
+in their own owner's bin.
+
+**The v2 delete is not the trash.** `DELETE /v2/network/{id}` soft-deletes the row, removes the
+network's files, and cannot be undone. The row is left with the same flags as a member, so the
+delete also clears its `parent`. Detached from every folder, it can never be reached by the walk
+down from a trashed folder, and so is never restored or permanently deleted with one.
+
+#### Listing
+
+**GET** `/v3/files/trash` returns the caller's trash roots. Members are not listed.
+
+Each entry carries two times:
+
+| Field | Meaning |
+| :---- | :---- |
+| `modificationTime` | When the object's content was last modified, as in every other listing. |
+| `trashedAt` | When the object was moved to the trash (`trashed_at`). The date a bin shows, and what the retention period counts from. |
+
+`trashedAt` is a field of `FileItemSummary` (`ndex-object-model` 3.0.7). It is set only in this
+listing and is absent from every other response.
+
+Through 3.0.9 this listing reported the trash time in `modificationTime`, because trashing
+overwrote the modification time and there was no other field. A client that showed that value as
+the deletion date has to read `trashedAt` instead.
+
+#### Restore
+
+**POST** `/v3/files/trash/restore` takes the ids of trash roots owned by the caller.
+
+1. Every id is checked before anything is changed. If any id is not a trash root owned by the
+   caller, the response is `404 Not Found` and nothing is restored. The same answer covers an id
+   that does not exist, a live object, an object in another user's trash, and a member of a group.
+   One answer for all four means the response does not tell a caller whether an id they do not own
+   exists. To get a member back, restore its root.
+2. Each root and all its members become live again, where they are. The root's `trashed_at` is
+   cleared. No `modification_time` is written.
+3. Each root is then placed. It stays in its original folder when that folder exists, is live, and
+   the caller has effective `write` on it. Otherwise it moves to the caller's home. Placement is
+   decided after step 2 for the whole request, so the result does not depend on the order of the
+   ids: a root whose original folder is another root in the same request goes back inside it.
+4. Every restored object, members included, is re-indexed for search, each as its own owner.
+
+Restore does nothing to permissions. Grants live on `folder_permission` and
+`user_network_membership` rows, which stay in place while an object is in the trash, and inherited
+permissions are resolved from the folder chain on every request. Sharing therefore comes back with
+the folder. An object relocated to home loses what it inherited from its original folder.
+
+#### Permanent delete
+
+**DELETE** `/v3/files/trash/{id}` deletes one trash root owned by the caller, with its members.
+Any other id is `404 Not Found`. **DELETE** `/v3/files/trash` deletes every trash root owned by
+the caller. Both run the same routine for each root:
+
+1. **Move out what is not a member.** Anything parented in the group that does not belong to it is
+   moved to its owner's home first. This is chiefly an object that was trashed on its own before
+   the folder was: it is a root in its own right and stays in the bin.
+2. **Hand back other people's networks.** A member network owned by someone other than the root's
+   owner returns to its owner's home as a live network, with its `modification_time` unchanged.
+   The forced delete now refuses such folders, so only folders trashed before that rule existed
+   can contain any.
+3. **Delete the members and the root**, together with the rows that reference them:
+   `user_network_membership` and `cyweb_workspace_network` for networks, `folder_permission` for
+   folders.
+4. Commit, then clear the search documents of everything deleted and remove the data directory of
+   each deleted network.
+
+The database is committed before files are removed. A failure in between leaves files that
+nothing refers to, rather than a row whose data is gone.
+
+Emptying the trash deletes trash roots and their members only. Rows that are soft-deleted without
+being in the bin, such as networks deleted through the v2 API, are left alone.
+
+`DELETE /v3/files/folders/{id}?permanent=true` follows the same rules for a folder that is not in
+the trash: the live tree is deleted with its network files, and anything in it that is already in
+the trash is moved to its owner's home, where it stays trashed.
+
+#### Search index
+
+* A logical delete removes the search document of every object it sends to the trash, and drops
+  the per-network query index of each network.
+* A restore rebuilds the document of every object it brings back, and the per-network query index
+  of each large network.
+* A permanent delete removes the documents of everything it deletes.
+
+#### Retention
+
+An object stays in the trash for `TrashRetentionDays` days (`ndex.properties`; 30 when absent).
+After that it can be permanently deleted without its owner asking. `0` or a negative number
+switches retention off. A value that is not a whole number is an error, and every sweep fails
+until it is corrected: the server does not guess how long users were promised.
+
+The server does not delete expired trash by itself. There is no timer inside it: deleting users'
+data is not something that should happen merely because the server is running, at a moment nobody
+chose, with no way to look first or to skip a night. A scheduled job outside the server asks for
+each sweep, normally cron running `purge-expired-trash.sh` once a night. The job only makes the
+call. The server does the work, because it alone knows what belongs to each trashed folder and can
+clear the database, the search index and the network files in the right order.
+
+Setting it up on a server (the window, the cron line, a dry run before the first sweep) is described
+in the repository `README.md`, "Admin: Trash Retention", and in `docker/RUNBOOK.md`, "Trash retention".
+
+**POST** `/v3/admin/trash/purge-expired`
+
+| Parameter | Meaning |
+| :---- | :---- |
+| `dryRun` | Defaults to `true`. Nothing is deleted unless this is exactly `false`. Any other value is `400`, so a misspelling cannot start a real run. |
+| `olderThanDays` | Overrides the window for this call. It may be longer than `TrashRetentionDays`, never shorter (`400`). |
+| `limit` | The most trash roots to delete in this call (default 500). |
+
+**Who may call it.** The call needs the admin key in the `NDEx-Admin-Key` header. The key is
+`NdexSystemUserPassword` from `ndex.properties`, base64 encoded: the key `PUT /v3/admin/user`
+already takes. Without it the answer is `401`. No user sign-in is involved; the "system user" in
+`ndex.properties` is configuration, not an account. The call must also be made directly to the
+server from a host in `ALLOWED_ADMIN_HOSTS`, otherwise `403`. A request that carries
+`X-Forwarded-For` was passed on by the web proxy and is refused whatever address it arrives from:
+behind a proxy on the same machine, every request from the internet arrives from the loopback
+address.
+
+**What a sweep does.**
+
+1. It takes a database advisory lock. A second sweep started meanwhile gets `409 Conflict`.
+2. It selects the trash roots, of every owner, whose `trashed_at` is older than the window,
+   oldest first, up to `limit`. Members are not selected: a member goes when its root goes.
+3. For each root, in a transaction of its own: lock the root row and check again that it is still
+   a trash root older than the window, then delete it with the routine described under
+   [Permanent delete](#permanent-delete). A root its owner restored or deleted in the meantime no
+   longer passes the check and is skipped. A restore that arrives while the root is locked fails
+   with `404` instead of bringing back an empty folder.
+4. A root that fails is logged and skipped; the sweep carries on with the rest.
+
+The response reports what was deleted, skipped and failed, and how many expired roots remain. It is
+`200` when no root failed and `500` when at least one did, so the job that made the call notices.
+
+| Response field | Meaning |
+| :---- | :---- |
+| `enabled` | `false` when `TrashRetentionDays` switches retention off. The response then carries only this, `dryRun` and a `message`. |
+| `dryRun` | Whether this call was a dry run. |
+| `retentionDays`, `trashedBefore` | The window this call used, and the time it works out to. Roots trashed before that time are expired. |
+| `expiredRoots` | Every expired root there was when the sweep started, whatever the `limit`. |
+| `wouldPurgeRoots` | Dry run only: how many of them a real run with this `limit` would delete. |
+| `purgedRoots` | Roots deleted by this call. |
+| `purgedFolders`, `purgedNetworks`, `purgedShortcuts` | What those roots held, in total. |
+| `releasedNetworks` | Member networks handed back to another owner instead of being deleted. |
+| `skippedRoots` | Roots their owner restored or deleted while the sweep was running. |
+| `failedRoots` | Roots that could not be deleted. The next sweep tries them again. |
+| `remainingExpiredRoots` | Expired roots still in the trash when the call ended. |
+
+A root's age is the time since its `trashed_at`. That column is written only when the object is
+trashed and when it is restored, so nothing that happens to an object while it is in the bin can
+make it expire early or late. An object that is restored and trashed again starts a new window.
+
+#### Known limitation
+
+A network deleted through the v2 API before the 3.1.0 upgrade, whose folder was already in the
+trash at upgrade time, cannot be told apart from a member of that folder. Restoring the folder
+brings it back as a network with no content. Only folders in the trash at upgrade time are
+affected.
+
+#### API functions
+
+List the caller's trash roots:
 
 **GET** `/v3/files/trash`
 
-Permanently deletes all trashed objects:  
+Restore trash roots, each with its members:
+
+**POST** `/v3/files/trash/restore`
+
+Permanently delete one trash root with its members:
+
+**DELETE** `/v3/files/trash/<UUID>`
+
+Permanently delete every trash root the caller owns:
+
 **DELETE** `/v3/files/trash`
 
-Delete network function in v3:
+Permanently delete every expired trash root of every user (admin key, scheduled job):
+
+**POST** `/v3/admin/trash/purge-expired`
+
+Delete a network in v3:
+
 **DELETE** `/v3/networks/<UUID>?permanent=<false|true>`
 
-Parameter permanent defaults to false which means a logical delete.
+Parameter `permanent` defaults to false, which means a logical delete.
 
      
 Notes:  
@@ -826,4 +1095,78 @@ ALTER TABLE IF EXISTS core.folder_permission
 CREATE INDEX idx_network_owneruuid_trash_true  
 ON core.network (owneruuid)  
 WHERE show_in_trash = true;
+```
+
+> `idx_network_owneruuid_trash_true` was never created by a migration script. It is superseded by
+> `network_trash_root_idx` below.
+
+## Database updates for the trash bin (3.1.0)
+
+Applied by `schema_update_3.0.5_to_3.1.0.sql`. The trash bin keeps the `is_deleted` and
+`show_in_trash` flags described in [Trash bin](#trash-bin). One column is added to each of
+`core.folder`, `core.network` and `core.shortcut`: `trashed_at`, described under
+[Trash time](#trash-time). No existing column is changed or dropped. The script is idempotent.
+
+A server older than 3.1.0 cannot move anything to the trash once this script has run: it sets
+`show_in_trash` without `trashed_at`, which the constraint in step 5 rejects. Apply the script and
+the new server together.
+
+```sql
+-- 1. Find trashed children by parent. Restoring or purging a trashed folder walks them, and the
+--    existing *_parent_idx indexes are partial on is_deleted = false, so they cover live rows only.
+CREATE INDEX IF NOT EXISTS folder_trashed_parent_idx   ON core.folder   (parent) WHERE is_deleted = true;
+CREATE INDEX IF NOT EXISTS network_trashed_parent_idx  ON core.network  (parent) WHERE is_deleted = true;
+CREATE INDEX IF NOT EXISTS shortcut_trashed_parent_idx ON core.shortcut (parent) WHERE is_deleted = true;
+
+-- 2. Find trash roots: the bin listing of one owner.
+CREATE INDEX IF NOT EXISTS folder_trash_root_idx   ON core.folder   (owneruuid) WHERE show_in_trash = true;
+CREATE INDEX IF NOT EXISTS network_trash_root_idx  ON core.network  (owneruuid) WHERE show_in_trash = true;
+CREATE INDEX IF NOT EXISTS shortcut_trash_root_idx ON core.shortcut (owneruuid) WHERE show_in_trash = true;
+
+-- 3. Detach networks deleted through the v2 API. A genuine member always sits in a trashed folder,
+--    so a deleted non-root network whose parent folder is live, or gone, must be a v2 deletion.
+UPDATE core.network n
+   SET parent = NULL
+ WHERE n.is_deleted = true
+   AND n.show_in_trash = false
+   AND n.parent IS NOT NULL
+   AND NOT EXISTS (SELECT 1 FROM core.folder f
+                    WHERE f."UUID" = n.parent AND f.is_deleted = true);
+
+-- 4. Only a deleted row can be a trash root. The flag is cleared on any live row first, so the
+--    constraint cannot fail and stop the upgrade.
+UPDATE core.folder   SET show_in_trash = false WHERE show_in_trash = true AND is_deleted = false;
+UPDATE core.network  SET show_in_trash = false WHERE show_in_trash = true AND is_deleted = false;
+UPDATE core.shortcut SET show_in_trash = false WHERE show_in_trash = true AND is_deleted = false;
+
+ALTER TABLE core.folder   DROP CONSTRAINT IF EXISTS folder_trash_root_is_deleted;
+ALTER TABLE core.folder   ADD  CONSTRAINT folder_trash_root_is_deleted   CHECK (NOT show_in_trash OR is_deleted);
+ALTER TABLE core.network  DROP CONSTRAINT IF EXISTS network_trash_root_is_deleted;
+ALTER TABLE core.network  ADD  CONSTRAINT network_trash_root_is_deleted  CHECK (NOT show_in_trash OR is_deleted);
+ALTER TABLE core.shortcut DROP CONSTRAINT IF EXISTS shortcut_trash_root_is_deleted;
+ALTER TABLE core.shortcut ADD  CONSTRAINT shortcut_trash_root_is_deleted CHECK (NOT show_in_trash OR is_deleted);
+
+-- 5. When a root went to the trash. Roots already in the bin take the time from modification_time,
+--    where earlier releases wrote it; one with no modification_time gets the current time, which
+--    keeps it for a full retention window.
+ALTER TABLE core.folder   ADD COLUMN IF NOT EXISTS trashed_at timestamp without time zone;
+ALTER TABLE core.network  ADD COLUMN IF NOT EXISTS trashed_at timestamp without time zone;
+ALTER TABLE core.shortcut ADD COLUMN IF NOT EXISTS trashed_at timestamp without time zone;
+
+UPDATE core.folder   SET trashed_at = COALESCE(modification_time, localtimestamp) WHERE show_in_trash = true AND trashed_at IS NULL;
+UPDATE core.network  SET trashed_at = COALESCE(modification_time, localtimestamp) WHERE show_in_trash = true AND trashed_at IS NULL;
+UPDATE core.shortcut SET trashed_at = COALESCE(modification_time, localtimestamp) WHERE show_in_trash = true AND trashed_at IS NULL;
+
+--    A row has a trashed_at exactly when it is a trash root. Cleared on anything else first, so the
+--    constraint cannot fail and stop the upgrade.
+UPDATE core.folder   SET trashed_at = NULL WHERE show_in_trash = false AND trashed_at IS NOT NULL;
+UPDATE core.network  SET trashed_at = NULL WHERE show_in_trash = false AND trashed_at IS NOT NULL;
+UPDATE core.shortcut SET trashed_at = NULL WHERE show_in_trash = false AND trashed_at IS NOT NULL;
+
+ALTER TABLE core.folder   DROP CONSTRAINT IF EXISTS folder_trash_root_has_trashed_at;
+ALTER TABLE core.folder   ADD  CONSTRAINT folder_trash_root_has_trashed_at   CHECK (show_in_trash = (trashed_at IS NOT NULL));
+ALTER TABLE core.network  DROP CONSTRAINT IF EXISTS network_trash_root_has_trashed_at;
+ALTER TABLE core.network  ADD  CONSTRAINT network_trash_root_has_trashed_at  CHECK (show_in_trash = (trashed_at IS NOT NULL));
+ALTER TABLE core.shortcut DROP CONSTRAINT IF EXISTS shortcut_trash_root_has_trashed_at;
+ALTER TABLE core.shortcut ADD  CONSTRAINT shortcut_trash_root_has_trashed_at CHECK (show_in_trash = (trashed_at IS NOT NULL));
 ```

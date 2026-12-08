@@ -180,6 +180,7 @@ fi
 source "${SCRIPT_DIR}/groups/10-networks.sh"
 source "${SCRIPT_DIR}/groups/20-search.sh"
 source "${SCRIPT_DIR}/groups/30-files.sh"
+source "${SCRIPT_DIR}/groups/35-trash.sh"
 source "${SCRIPT_DIR}/groups/40-permissions.sh"
 
 # ══════════════════════════════════════════════════════════════════════════════

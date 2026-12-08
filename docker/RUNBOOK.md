@@ -471,3 +471,93 @@ docker start ndex-services   # on SERVICES_HOST — wait for "NDEx Deploy Contai
 docker start ndex-keycloak   # on KEYCLOAK_HOST — wait for "NDEx Deploy Container Ready"
 docker start ndex-app        # on NDEX_HOST
 ```
+
+---
+
+# Trash retention
+
+Items in the trash are permanently deleted once they have been there longer than the retention
+window. The server never does this by itself: a scheduled job has to ask it to, once a night. Until
+one is set up, trash is kept until its owner empties it and keeps counting against their storage.
+
+## The window
+
+`TrashRetentionDays` in `ndex.properties`. It is 30 when the property is absent. `0` or a negative
+number switches retention off: the nightly job then succeeds and deletes nothing. The value must be
+a whole number. With anything else the server refuses every sweep and the job exits non-zero until
+the property is corrected.
+
+The window is counted from the time an item was moved to the trash, not from the time it was last
+modified.
+
+## Schedule it
+
+The job is `purge-expired-trash.sh` (`docker/scripts/` in the source tree, `/usr/local/bin/` in
+the image). It makes one call to the server and prints the server's summary; the server does the
+deleting. Run it from cron on the machine NDEx runs on.
+
+NDEx in a container (use `ndex-app` for the microservices deployment):
+
+```
+15 3 * * *  docker exec ndex purge-expired-trash.sh >> /var/log/ndex-trash-retention.log 2>&1
+```
+
+NDEx on Kubernetes:
+
+```bash
+kubectl -n ndex exec deploy/ndex -- purge-expired-trash.sh
+```
+
+The Deployment is named after the Helm release, so `deploy/ndex` is right for a release installed
+as `ndex`; use your release name otherwise. The chart does not create a CronJob for this. Schedule
+that command with whatever runs jobs in your cluster.
+
+NDEx installed directly on a server:
+
+```
+15 3 * * *  NDEX_PROPERTIES=/opt/ndex/conf/ndex.properties /opt/ndex/bin/purge-expired-trash.sh >> /var/log/ndex/trash-retention.log 2>&1
+```
+
+Three things have to be true for the server to accept the call:
+
+- **It is made on the server itself, straight to Tomcat** (`NDEX_URL`, default
+  `http://127.0.0.1:8080`), not to the public address. A call that arrives through the web proxy
+  is refused.
+- **`ALLOWED_ADMIN_HOSTS` in `ndex.properties` includes `localhost`.** The container's default
+  configuration has it.
+- **The user running the job can read `ndex.properties`.** The script takes the admin key from
+  `NdexSystemUserPassword` there.
+
+## Before the first run
+
+The first run deletes everything that is already older than the window. See how much that is first:
+
+```bash
+docker exec ndex purge-expired-trash.sh --dry-run
+```
+
+`expiredRoots` in the output is the number of expired trash entries. A folder counts once, however
+much it holds. `wouldPurgeRoots` is how many of them one real run would delete. Each run deletes at
+most 500 entries (`--limit N` to change it), so a large backlog is worked off over several nights;
+`remainingExpiredRoots` shows what is left.
+
+## Reading the log
+
+Each run writes one line: the time, the HTTP status, and the server's summary.
+
+| Field | Meaning |
+| :---- | :---- |
+| `enabled` | `false` when `TrashRetentionDays` switches retention off. The line then has a `message` and none of the counts below. |
+| `dryRun` | `true` for a `--dry-run`, which deletes nothing. |
+| `retentionDays`, `trashedBefore` | The window this run used, and the time it works out to. Entries trashed before that time are expired. |
+| `expiredRoots` | Expired trash entries there were when the run started. |
+| `wouldPurgeRoots` | Dry run only: how many of them a real run would delete. |
+| `purgedRoots` | Trash entries permanently deleted in this run. |
+| `purgedFolders`, `purgedNetworks`, `purgedShortcuts` | What those entries held, in total. |
+| `releasedNetworks` | Networks that were in a deleted folder but belong to another user. They are returned to their owner, not deleted. |
+| `skippedRoots` | Entries their owner restored or deleted while the run was in progress. |
+| `failedRoots` | Entries that could not be deleted. The server log has the reason; the next run tries them again. |
+| `remainingExpiredRoots` | Expired entries still waiting, because of the limit or a failure. |
+
+The script exits non-zero, so cron reports it, when the server cannot be reached, refuses the call,
+or `failedRoots` is not 0.
