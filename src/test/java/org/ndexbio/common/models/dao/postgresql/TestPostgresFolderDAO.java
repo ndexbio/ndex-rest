@@ -727,6 +727,150 @@ public class TestPostgresFolderDAO {
     // caller. The surviving network audience path (getAllMembershipsOnNetwork -> effectiveMembers, still
     // used by SolrIndexBuilder and CXNetworkLoader) is asserted in TestPostgresNetworkDAO.
 
+    // ── a delete locks the folders it covers before it reads what they hold (issue #235) ────────
+    //
+    // A request that puts a network into a folder after slow work locks that folder's row while it
+    // writes. The delete has to take a conflicting lock first, or it can decide the folder is empty,
+    // or collect what to delete with it, just before the other request commits one more item.
+
+    /** As {@link #connectionYielding}, also capturing every statement prepared, in order. */
+    private static Connection capturingConnectionYielding(Capture<String> sql, ResultSet... queryResults)
+            throws SQLException {
+        PreparedStatement pst = createNiceMock(PreparedStatement.class);
+        for (ResultSet rs : queryResults) {
+            expect(pst.executeQuery()).andReturn(rs);
+        }
+        // Any query after those finds nothing: these cases are about the order of the statements.
+        ResultSet nothing = createNiceMock(ResultSet.class);
+        replay(nothing);
+        expect(pst.executeQuery()).andReturn(nothing).anyTimes();
+        expect(pst.executeUpdate()).andReturn(1).anyTimes();
+        replay(pst);
+
+        Connection conn = createNiceMock(Connection.class);
+        expect(conn.prepareStatement(capture(sql))).andReturn(pst).anyTimes();
+        replay(conn);
+        return conn;
+    }
+
+    @Test
+    public void nonForceDeleteLocksTheFolderBeforeCheckingThatItIsEmpty() throws Exception {
+        Capture<String> sql = newCapture(CaptureType.ALL);
+        Connection conn = capturingConnectionYielding(sql, countRow(0), countRow(0), countRow(0));
+
+        new PostgresFolderDAO(conn).deleteFolder(FOLDER, false, false);
+
+        String first = sql.getValues().get(0).toLowerCase();
+        assertTrue("the first statement must lock the folder row: " + first,
+                first.contains("from folder") && first.endsWith("for update"));
+        assertTrue("the emptiness check must come after the lock: " + sql.getValues().get(1),
+                sql.getValues().get(1).contains("COUNT(*)"));
+    }
+
+    @Test
+    public void forceDeleteLocksTheWholeLiveSubtreeBeforeCollectingItsContents() throws Exception {
+        Capture<String> sql = newCapture(CaptureType.ALL);
+        Connection conn = capturingConnectionYielding(sql);
+
+        new PostgresFolderDAO(conn).deleteFolder(FOLDER, true, false);
+
+        String first = sql.getValues().get(0).toLowerCase();
+        assertTrue("the first statement must walk the subtree: " + first, first.contains("with recursive"));
+        assertTrue("only live descendants are part of the delete: " + first, first.contains("is_deleted = false"));
+        assertTrue("it must lock the folder rows: " + first, first.endsWith("for update of f"));
+        assertTrue("rows must be locked in a fixed order, so two deletes cannot lock each other out: " + first,
+                first.contains("order by"));
+        assertTrue("the delete itself must come after the lock",
+                sql.getValues().subList(1, sql.getValues().size()).stream().anyMatch(q -> q.startsWith("UPDATE folder")));
+    }
+
+    /**
+     * One pass over the subtree is not enough when forcing. The pass finds the subtree as it was when
+     * the statement began, and then waits for a request that was adding a subfolder; that subfolder is
+     * part of the delete and was not locked. The lock is repeated until a pass finds nothing new.
+     */
+    @Test
+    public void forceDeleteRepeatsTheLockUntilTheSubtreeStopsGrowing() throws Exception {
+        Capture<String> sql = newCapture(CaptureType.ALL);
+        ResultSet nothing = createNiceMock(ResultSet.class);
+        replay(nothing);
+
+        // The first pass locks two folders, the second finds a third, the third finds no more.
+        PreparedStatement pst = createNiceMock(PreparedStatement.class);
+        expect(pst.execute()).andReturn(true).times(3);
+        expect(pst.getResultSet()).andReturn(uuidRows(FOLDER, SUBFOLDER));
+        expect(pst.getResultSet()).andReturn(uuidRows(FOLDER, SUBFOLDER, NETWORK));
+        expect(pst.getResultSet()).andReturn(uuidRows(FOLDER, SUBFOLDER, NETWORK));
+        expect(pst.executeQuery()).andReturn(nothing).anyTimes();
+        expect(pst.executeUpdate()).andReturn(1).anyTimes();
+        replay(pst);
+        Connection conn = createNiceMock(Connection.class);
+        expect(conn.prepareStatement(capture(sql))).andReturn(pst).anyTimes();
+        replay(conn);
+
+        new PostgresFolderDAO(conn).deleteFolder(FOLDER, true, false);
+
+        List<String> issued = sql.getValues();
+        int passes = 0;
+        while (issued.get(passes).toLowerCase().endsWith("for update of f")) {
+            passes++;
+        }
+        assertEquals("two folders, then three, then three again", 3, passes);
+        assertFalse("nothing may be locked again once the delete has started reading",
+                issued.subList(passes, issued.size()).stream().anyMatch(q -> q.toLowerCase().endsWith("for update of f")));
+        verify(pst);
+    }
+
+    /**
+     * Two passes that lock the same number of folders have not necessarily locked the same folders.
+     * A folder can be moved out of the subtree before its row is locked while another is committed
+     * into it, and the one that is new may be given a subfolder while the pass waits for its row.
+     * Ending on equal counts left that subfolder unlocked, so a request could still put an item into
+     * it while it was being trashed. The lock ends only when a pass finds no folder it had not seen.
+     */
+    @Test
+    public void forceDeleteKeepsLockingWhenAPassFindsDifferentFoldersOfTheSameNumber() throws Exception {
+        Capture<String> sql = newCapture(CaptureType.ALL);
+        ResultSet nothing = createNiceMock(ResultSet.class);
+        replay(nothing);
+
+        // SUBFOLDER leaves and NETWORK arrives (two folders both times), then SHORTCUT is found
+        // inside NETWORK, then nothing new. The ids are only ids here; all four stand for folders.
+        PreparedStatement pst = createNiceMock(PreparedStatement.class);
+        expect(pst.execute()).andReturn(true).times(4);
+        expect(pst.getResultSet()).andReturn(uuidRows(FOLDER, SUBFOLDER));
+        expect(pst.getResultSet()).andReturn(uuidRows(FOLDER, NETWORK));
+        expect(pst.getResultSet()).andReturn(uuidRows(FOLDER, NETWORK, SHORTCUT));
+        expect(pst.getResultSet()).andReturn(uuidRows(FOLDER, NETWORK, SHORTCUT));
+        expect(pst.executeQuery()).andReturn(nothing).anyTimes();
+        expect(pst.executeUpdate()).andReturn(1).anyTimes();
+        replay(pst);
+        Connection conn = createNiceMock(Connection.class);
+        expect(conn.prepareStatement(capture(sql))).andReturn(pst).anyTimes();
+        replay(conn);
+
+        new PostgresFolderDAO(conn).deleteFolder(FOLDER, true, false);
+
+        List<String> issued = sql.getValues();
+        int passes = 0;
+        while (issued.get(passes).toLowerCase().endsWith("for update of f")) {
+            passes++;
+        }
+        assertEquals("two folders, two different folders, three, then three again", 4, passes);
+        verify(pst);
+    }
+
+    /** Without force the delete covers one folder, which cannot grow: one pass. */
+    @Test
+    public void nonForceDeleteLocksOnce() throws Exception {
+        Capture<String> sql = newCapture(CaptureType.ALL);
+        Connection conn = capturingConnectionYielding(sql, countRow(0), countRow(0), countRow(0));
+
+        new PostgresFolderDAO(conn).deleteFolder(FOLDER, false, false);
+
+        assertEquals(1, sql.getValues().stream().filter(q -> q.toLowerCase().endsWith("for update")).count());
+    }
+
     // ── deleteFolder reports the ids it affected ─────────────────────────────
     //
     // A force delete cascades over the whole subtree, but Solr docs live outside the transaction, so the

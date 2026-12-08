@@ -118,6 +118,30 @@ public interface NetworkDAO extends AutoCloseable {
     boolean accessKeyIsValid(UUID networkId, String accessKey) throws SQLException;
     
     void setNetworkFolder(UUID networkId, UUID parentId) throws SQLException, NdexException;
+
+    /**
+     * Establishes, inside this DAO's transaction, that {@code folderId} is still live and that
+     * {@code userId} may write into it, by owning it or by WRITE granted on it or on a folder above
+     * it, and locks the folder's row until the transaction ends.
+     *
+     * <p>Every request that puts an item into a folder calls this in the transaction that writes
+     * the parent. The check the services make beforehand ({@code FolderWriteGuard}) runs on another
+     * connection and is an answer at one moment: the folder can be moved to the trash after it, and
+     * its row is still there, so the write would succeed and leave a live item inside a deleted
+     * folder. {@code FolderDAO.deleteFolder} takes a conflicting lock before it looks at what a
+     * folder holds, so either the delete waits and then covers the new item, or this call waits and
+     * then finds the folder gone.</p>
+     *
+     * <p><b>Call it before the first write of the transaction.</b> A delete locks folders first and
+     * the rows of what they hold afterwards, including, through the storage triggers on
+     * {@code network}, the row of each network owner. A request that writes first and locks the
+     * folder second takes those locks in the opposite order, and the two can deadlock.</p>
+     *
+     * @param folderId the folder the item is going into, or null for the top level, which needs no
+     *        check and locks nothing
+     * @return false if the folder does not exist, is in the trash, or the user may not write into it
+     */
+    boolean lockFolderIfWritable(UUID folderId, UUID userId) throws SQLException;
     
     UUID getNetworkFolder(UUID networkId) throws SQLException;
 

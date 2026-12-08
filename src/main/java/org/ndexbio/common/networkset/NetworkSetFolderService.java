@@ -133,7 +133,15 @@ public interface NetworkSetFolderService {
 	 * <p>Every target is validated before anything is written, so a list containing an unreadable id
 	 * creates nothing. Ids already in the set are skipped rather than duplicated.
 	 *
+	 * <p>A set is a folder, so this puts shortcuts into a folder and follows the rule for that: the
+	 * caller must own the folder or hold WRITE on it, and the folder must not be in the trash. That
+	 * is established in the transaction that inserts the shortcuts, whatever the caller checked
+	 * beforehand.
+	 *
+	 * @param ownerId the caller, who will own the shortcuts; not necessarily the owner of the set
 	 * @return the ids of the shortcuts created
+	 * @throws org.ndexbio.model.exceptions.UnauthorizedOperationException the caller may not write into the set's folder, or the
+	 *         folder is in the trash or does not exist
 	 * @throws NdexException a target does not exist or is not readable by {@code ownerId}
 	 */
 	List<UUID> addMembers(UUID folderId, UUID ownerId, List<UUID> networkIds) throws SQLException, NdexException;

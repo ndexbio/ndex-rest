@@ -35,6 +35,7 @@ import org.ndexbio.model.object.NetworkSet;
 import org.ndexbio.model.object.User;
 import org.ndexbio.model.object.network.VisibilityType;
 import org.ndexbio.rest.Configuration;
+import org.ndexbio.rest.services.v3.files.FolderWriteGuard;
 import org.ndexbio.task.NdexServerQueue;
 import org.ndexbio.task.SolrTaskDeleteFiles;
 
@@ -210,11 +211,16 @@ public class NetworkSetServiceV2 extends NdexService {
 			+ " Adds each posted network to the **folder** as a **shortcut**; the networks themselves are "
 			+ "not moved. Every posted id must be readable by the caller — if any one fails, the whole "
 			+ "request is rejected and no shortcut is created. Ids already in the set are ignored rather "
-			+ "than duplicated.",
+			+ "than duplicated. This is the same operation as creating shortcuts in the folder with "
+			+ "POST /v3/files/shortcuts and follows the same rule: the caller must own the folder or hold "
+			+ "WRITE on it, granted on the folder itself or inherited from a folder above it. The "
+			+ "shortcuts belong to the caller.",
 			deprecated = true)
 	@ApiResponse(responseCode = "201", description = "The networks were added to the set")
 	@ApiResponse(responseCode = "400", description = "A posted network does not exist or is not readable by the caller")
-	@ApiResponse(responseCode = "401", description = "Unauthorized — the caller is not the owner of this network set")
+	@ApiResponse(responseCode = "401", description = "Unauthorized — the caller neither owns the set's folder nor "
+			+ "holds WRITE on it, or the set does not exist or is in the trash. The folder is checked again when "
+			+ "the shortcuts are written, so a set moved to the trash while the request runs is refused too.")
 	@Produces("text/plain")
 	public Response addNetworksToSet(final List<UUID> networkIds,
 			@PathParam("networksetid") final String networkSetIdStr) throws Exception {
@@ -222,8 +228,10 @@ public class NetworkSetServiceV2 extends NdexService {
 		UUID setId = UUID.fromString(networkSetIdStr);
 		NetworkSetFolderService service = networkSetService();
 
-		if (!service.isSetOwner(setId, getLoggedInUserId()))
-			throw new UnauthorizedOperationException("Signed in user is not the owner of this network set.");
+		// A set is a folder and a member is a shortcut in it, so the rule is the one for putting an
+		// item into a folder, not ownership of the set. This is the early answer; addMembers
+		// establishes it again in the transaction that inserts.
+		FolderWriteGuard.requireWritable(setId, getLoggedInUserId());
 
 		for (UUID shortcutId : service.addMembers(setId, getLoggedInUserId(), networkIds)) {
 			// createShortcut always inserts PRIVATE.
