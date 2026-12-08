@@ -115,8 +115,11 @@ After a query is run on a saved result, and again on the saved result of that:
 | The saved result of query 1 | Query nodes of query 2 | Query nodes of query 1 | |
 | The saved result of query 2 | Query nodes of query 3 | Query nodes of query 1 | Query nodes of query 2 |
 
-`querynode` is always the current query, and among the numbered attributes a higher number is a
-more recent query.
+`querynode` is always the current query. In this sequence, where the original network has no
+`querynode` attributes and each result is saved unchanged, a higher number is a more recent query.
+That does not hold in general, because the rename takes the smallest unused number: if
+`querynode(1)` was removed from a saved result and `querynode(2)` was kept, the next rename reuses
+`querynode(1)`, which then holds a more recent query than `querynode(2)`.
 
 ### v2 endpoints (CX results)
 
