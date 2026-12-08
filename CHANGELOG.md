@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ndex-rest and its Helm chart (NDEx REST Helm) are versioned and released separately, each under its
 own heading.
 
+## [3.0.10] - Unreleased
+
+### Fixed
+
+- **A newly built image can again start on data written by a released one.** The image left it to
+  the PostgreSQL packages to create the `postgres` account, so its user id was whatever was free
+  when they were installed. A packaging update changed that id from 101 to 999 with no change on our
+  side, and PostgreSQL in an image built after it could not read an existing data directory: the
+  container stopped at start-up and reported the data as corrupt. The `solr` account would have
+  moved in the same way. Both accounts are now created with fixed ids before any package is
+  installed (`postgres` 101:102, `solr` 999:999), the ids the released images have. No released
+  image is affected; 3.0.9 was built before the packaging update. [#238](https://github.com/ndexbio/ndex-rest/issues/238)
+
 ## [3.0.9] - 2026-10-30
 
 ### Changed

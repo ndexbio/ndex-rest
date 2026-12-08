@@ -7,6 +7,27 @@ ARG POSTGRES_VERSION=16
 ARG MAILHOG_VERSION=1.0.1
 ENV PATH="/usr/lib/postgresql/${POSTGRES_VERSION}/bin:${PATH}"
 
+# ── Service accounts, with fixed ids ──────────────────────────────────────────
+# The postgres and solr accounts own the data in /apps/postgres/data and /apps/solr/data, which
+# live on a volume that outlasts the image. A deployment is upgraded by starting a new image on
+# the old volume, so these ids must stay what the released images have: postgres 101:102 and
+# solr 999:999 (read from the 3.0.4, 3.0.6 and 3.0.9 images).
+#
+# They are created here, before any package is installed, and with explicit ids; please keep both.
+# Left to the packages, the ids are whatever is free when each package is set up, and that changed
+# without any change to this file: postgresql-common 297 began to pull in systemd and to create
+# postgres as 999:999. PostgreSQL in such an image cannot read a released image's data directory,
+# and start.sh then reports the data as corrupt (issue #238). The postgresql packages and the Solr
+# step below find the accounts already present and leave them alone.
+#
+# If the base image ever takes one of these ids, this step fails. That is intended: change the
+# base image or free the id, do not change the numbers.
+RUN groupadd --system --gid 102 postgres \
+    && useradd --system --uid 101 --gid postgres --home-dir /var/lib/postgresql \
+               --shell /bin/bash --comment "PostgreSQL administrator" postgres \
+    && groupadd --system --gid 999 solr \
+    && useradd --system --uid 999 --gid solr --home-dir /opt/solr --shell /sbin/nologin solr
+
 # ── System packages ───────────────────────────────────────────────────────────
 # postgresql-${POSTGRES_VERSION}  — Postgres server
 # supervisor gosu                 — process manager, privilege drop
@@ -46,8 +67,6 @@ RUN curl -fsSL \
     && tar -xzf /tmp/solr.tgz -C /opt \
     && mv "/opt/solr-${SOLR_VERSION}" /opt/solr \
     && rm /tmp/solr.tgz \
-    && groupadd -r solr \
-    && useradd -r -g solr -d /opt/solr -s /sbin/nologin solr \
     && chown -R solr:solr /opt/solr
 
 # ── MailHog ───────────────────────────────────────────────────────────────────
