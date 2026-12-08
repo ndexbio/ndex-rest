@@ -754,6 +754,10 @@ wait_for_task_queue_drain "the #235 transfers"
 # locks the folders it covers before it reads what they hold. Each case below holds one side open
 # in a psql transaction and sends the other through the API: the request has to wait for the
 # transaction, and then act on what it committed.
+#
+# A transaction that stands in for the trashing of a folder sets trashed_at as the server does. A
+# trash root without one violates folder_trash_root_has_trashed_at (3.1.0), and w_hold discards
+# psql's output, so the only sign would be "never got as far as holding its locks".
 W_HOLD_SECONDS=10
 w_holders() { psql_ndex "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'PgSleep' AND query LIKE '%w235-hold%'"; }
 w_hold() { # sql [sql-after-the-wait] -> returns once a background transaction has run the first and is holding its locks
@@ -785,7 +789,7 @@ W_RACE=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/folders/" '{"name":"write-chec
 [[ -n "${W_RACE}" ]] || api_fail "#235: could not create the folder to trash during a copy"
 W_NETS_BEFORE=$(psql_ndex "SELECT count(*) FROM core.network")
 W_DIRS_BEFORE=$(w_staged_dirs)
-w_hold "UPDATE core.folder SET is_deleted = true, show_in_trash = true WHERE \\\"UUID\\\" = '${W_RACE}'"
+w_hold "UPDATE core.folder SET is_deleted = true, show_in_trash = true, trashed_at = localtimestamp WHERE \\\"UUID\\\" = '${W_RACE}'"
 w_expect "a copy into a folder that is trashed while the copy runs is refused" 401 \
   "${A_AUTH}" POST "${BASE_URL}/v3/files/copy" "{\"fileId\":\"${V3_PUB_UUID}\",\"type\":\"NETWORK\",\"targetId\":\"${W_RACE}\"}"
 w_released "it was refused only once the trashing had committed"
@@ -857,7 +861,7 @@ W_TR=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/folders/" '{"name":"write-check-
 W_TR_NET=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/copy" "{\"fileId\":\"${V3_PUB_UUID}\",\"type\":\"NETWORK\",\"targetId\":\"${W_TR}\"}")
 [[ -n "${W_TR_NET}" ]] || api_fail "#235: could not copy the network to transfer"
 wait_for_task_queue_drain "the #235 network to transfer during a trashing"
-w_hold "UPDATE core.folder SET is_deleted = true, show_in_trash = true WHERE \\\"UUID\\\" = '${W_TR}'"
+w_hold "UPDATE core.folder SET is_deleted = true, show_in_trash = true, trashed_at = localtimestamp WHERE \\\"UUID\\\" = '${W_TR}'"
 w_transfer "a network is transferred while the folder it sits in is being trashed" "${A_AUTH}" "${W_TR_NET}" "${P_UID2}"
 w_released "the shortcut was written only once the trashing had committed"
 w_db_expect "the old owner's shortcut is at their top level, not inside the trashed folder" "top" \
@@ -873,7 +877,7 @@ w_into_folder_being_trashed() { # label auth method url json   (__DEST__ in url 
   local dest rows
   dest=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/folders/" '{"name":"write-check-235-going"}')
   [[ -n "${dest}" ]] || api_fail "#235: could not create a folder to trash ($1)"
-  w_hold "UPDATE core.folder SET is_deleted = true, show_in_trash = true WHERE \\\"UUID\\\" = '${dest}'"
+  w_hold "UPDATE core.folder SET is_deleted = true, show_in_trash = true, trashed_at = localtimestamp WHERE \\\"UUID\\\" = '${dest}'"
   w_expect "$1 a folder that is trashed meanwhile is refused" 401 "$2" "$3" "${4//__DEST__/${dest}}" "${5//__DEST__/${dest}}"
   w_released "it was refused only once the trashing had committed"
   rows=$(w_rows_in "${dest}")
@@ -906,7 +910,7 @@ W_UP=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/folders/" '{"name":"write-check-
 [[ -n "${W_UP}" ]] || api_fail "#235: could not create the folder to trash during an upload"
 W_NETS_BEFORE=$(psql_ndex "SELECT count(*) FROM core.network")
 W_DIRS_BEFORE=$(w_staged_dirs)
-w_hold "UPDATE core.folder SET is_deleted = true, show_in_trash = true WHERE \\\"UUID\\\" = '${W_UP}'"
+w_hold "UPDATE core.folder SET is_deleted = true, show_in_trash = true, trashed_at = localtimestamp WHERE \\\"UUID\\\" = '${W_UP}'"
 W_UP_HTTP=$(curl -s -o /dev/null -w '%{http_code}' -X POST -u "${A_AUTH}" -H 'Content-Type: application/json' \
   --data-binary "@${FIXTURES_DIR}/C. burnetii Network.cx2" "${BASE_URL}/v3/networks?folderId=${W_UP}")
 p_expect "uploading a network into a folder that is trashed meanwhile is refused" "${W_UP_HTTP}" 401
