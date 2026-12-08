@@ -109,6 +109,13 @@ with no content. The upgrade detaches the ones it can identify.
 - **`DELETE /v3/files/trash/{uuid}` answered `500` for an id that is not in the trash.** It now
 answers `404`, as documented.
 - **Permanently deleting a network that is in a Cytoscape Web workspace failed** with a server error.
+- **`preserveCoordinates=true` had no effect on `POST /v3/search/networks/{networkId}/interconnectquery`
+and `POST /v3/search/networks/{networkId}/filteredDirectQuery`.** The server passed the option to the
+NDEx Neighborhood Query service under a misspelled name, which that service's `interconnectquery`
+endpoint did not read. Node coordinates are now kept on all three v3 query endpoints.
+  - **Operators:** this needs a Neighborhood Query service build that reads `preserveCoordinates` on both
+  of its endpoints (ndexbio/ndex-neighborhood-query-java#28). Deploy the two together. With an older
+  query service, `POST /v3/search/networks/{networkId}/query` stops keeping coordinates.
 ### Changed
 
 - **Every route that puts an item into a folder now checks write access to that folder the same
