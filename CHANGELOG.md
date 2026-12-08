@@ -7,7 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ndex-rest and its Helm chart (NDEx REST Helm) are versioned and released separately, each under its
 own heading.
 
-## [3.0.10] - Unreleased
+## [3.1.0] - Unreleased
+
+This release is 3.1.0, not 3.0.10 as its development builds were labelled. It adds a feature (trash
+retention) and changes how several requests answer, which under Semantic Versioning is a minor
+release, not a patch. The schema migration is named to match: `schema_update_3.0.5_to_3.1.0.sql`.
 
 ### Added
 
@@ -57,17 +61,17 @@ so does everything that went to the trash with a folder. See Fixed.
 item was moved to the trash. A client that shows `modificationTime` as the deletion date must read
 `trashedAt` instead. `trashedAt` is also what trash retention counts from.
   - The `ndex-object-model` dependency advances 3.0.6 → 3.0.7, which is what carries the new field.
-- **Operators:** `schema_update_3.0.5_to_3.0.10.sql` adds a `trashed_at` column to `core.folder`,
+- **Operators:** `schema_update_3.0.5_to_3.1.0.sql` adds a `trashed_at` column to `core.folder`,
 `core.network` and `core.shortcut`, with indexes and check constraints, and fills `trashed_at` for
 what is already in the trash. No existing column is changed.
   - **Container deployments:** it runs on the first start. No action is needed.
   - **WAR deployments must run it manually**, with the server stopped, before starting the new WAR:
     ```bash
-    psql -h <host> -U <ndex_user> -d <db> -v ON_ERROR_STOP=1 -f schema_update_3.0.5_to_3.0.10.sql
+    psql -h <host> -U <ndex_user> -d <db> -v ON_ERROR_STOP=1 -f schema_update_3.0.5_to_3.1.0.sql
     psql -h <host> -U <ndex_user> -d <db> \
-      -c "INSERT INTO core.schema_version (version) VALUES ('3.0.10');"
+      -c "INSERT INTO core.schema_version (version) VALUES ('3.1.0');"
     ```
-  - The script and the new server go together. Without the script, 3.0.10 cannot move anything to
+  - The script and the new server go together. Without the script, 3.1.0 cannot move anything to
   the trash. Once it has run, 3.0.9 and earlier cannot either.
 
 ### Fixed

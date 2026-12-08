@@ -171,7 +171,7 @@ curl -s -o /dev/null -X POST -u "${OWNER}:${OWNER_PW}" -H 'Content-Type: applica
   "${BASE_URL}/v3/files/sharing/members"
 ok "seeded: shared folder, its contents, and a direct-WRITE-under-READ fixture"
 
-# Trash fixtures for schema_update_3.0.5_to_3.0.10. Two networks that end up in the same state on
+# Trash fixtures for schema_update_3.0.5_to_3.1.0. Two networks that end up in the same state on
 # the released image — soft-deleted, not a trash root, still parented in a folder — for opposite
 # reasons, which the migration has to tell apart:
 #   M_V2NET    deleted through the v2 API. Its folder stays live. Not in the bin, files gone: the
@@ -236,13 +236,13 @@ start_container "${CURRENT_IMAGE}"
 ok "current build started on the pre-existing data volume"
 
 expect "schema advanced to the current version in one boot" \
-  "$(psql_mig "SELECT version FROM core.schema_version ORDER BY applied_at DESC LIMIT 1")" "3.0.10"
+  "$(psql_mig "SELECT version FROM core.schema_version ORDER BY applied_at DESC LIMIT 1")" "3.1.0"
 expect "no data was lost across the upgrade" \
   "$(psql_mig "SELECT count(*) FROM core.network WHERE is_deleted=false")" "${PRE_NETS}"
 expect "network_parent_idx exists" \
   "$(psql_mig "SELECT count(*) FROM pg_indexes WHERE schemaname='core' AND indexname='network_parent_idx'")" 1
 
-# schema_update_3.0.5_to_3.0.10: trash indexes, the trash-flag invariants, the v2-delete data fix,
+# schema_update_3.0.5_to_3.1.0: trash indexes, the trash-flag invariants, the v2-delete data fix,
 # and trashed_at.
 expect "trash indexes exist (trashed children by parent, trash roots by owner)" \
   "$(psql_mig "SELECT count(*) FROM pg_indexes WHERE schemaname='core' AND indexname IN ('folder_trashed_parent_idx','network_trashed_parent_idx','shortcut_trashed_parent_idx','folder_trash_root_idx','network_trash_root_idx','shortcut_trash_root_idx')")" 6

@@ -770,7 +770,7 @@ folder and all its contents as modified at that moment, which also moved them to
 listing sorted by modification time. One column cannot hold both "when the content last changed"
 and "when this went to the trash", so the trash time has its own.
 
-Trash roots that were already in the bin at the 3.0.10 upgrade get `trashed_at` from their
+Trash roots that were already in the bin at the 3.1.0 upgrade get `trashed_at` from their
 `modification_time`, which is where their trash time was written. Their earlier last-modified
 time was already overwritten and cannot be recovered.
 
@@ -951,7 +951,7 @@ make it expire early or late. An object that is restored and trashed again start
 
 #### Known limitation
 
-A network deleted through the v2 API before the 3.0.10 upgrade, whose folder was already in the
+A network deleted through the v2 API before the 3.1.0 upgrade, whose folder was already in the
 trash at upgrade time, cannot be told apart from a member of that folder. Restoring the folder
 brings it back as a network with no content. Only folders in the trash at upgrade time are
 affected.
@@ -1100,14 +1100,14 @@ WHERE show_in_trash = true;
 > `idx_network_owneruuid_trash_true` was never created by a migration script. It is superseded by
 > `network_trash_root_idx` below.
 
-## Database updates for the trash bin (3.0.10)
+## Database updates for the trash bin (3.1.0)
 
-Applied by `schema_update_3.0.5_to_3.0.10.sql`. The trash bin keeps the `is_deleted` and
+Applied by `schema_update_3.0.5_to_3.1.0.sql`. The trash bin keeps the `is_deleted` and
 `show_in_trash` flags described in [Trash bin](#trash-bin). One column is added to each of
 `core.folder`, `core.network` and `core.shortcut`: `trashed_at`, described under
 [Trash time](#trash-time). No existing column is changed or dropped. The script is idempotent.
 
-A server older than 3.0.10 cannot move anything to the trash once this script has run: it sets
+A server older than 3.1.0 cannot move anything to the trash once this script has run: it sets
 `show_in_trash` without `trashed_at`, which the constraint in step 5 rejects. Apply the script and
 the new server together.
 

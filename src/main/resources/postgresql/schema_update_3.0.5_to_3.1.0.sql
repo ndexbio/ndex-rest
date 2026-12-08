@@ -1,4 +1,4 @@
--- NDEx schema migration: 3.0.5 → 3.0.10
+-- NDEx schema migration: 3.0.5 → 3.1.0
 -- Trash bin: indexes for trashed rows, a one-time data fix, the invariants behind the trash flags,
 -- and a trashed_at column recording when a trash root went to the trash.
 --
@@ -127,9 +127,9 @@ UPDATE core.shortcut SET trashed_at = COALESCE(modification_time, localtimestamp
 -- A row is a trash root exactly when it has a trashed_at. Retention selects roots by that column, so
 -- a root without one would never expire, and a timestamp on anything else would mean nothing.
 --
--- This ties the schema to the server version. A server older than 3.0.10 sets show_in_trash without
+-- This ties the schema to the server version. A server older than 3.1.0 sets show_in_trash without
 -- trashed_at, so once this constraint exists its trash operations fail. Apply this script and the
--- 3.0.10 server together.
+-- 3.1.0 server together.
 --
 -- No row can carry trashed_at without being a root at this point (the column is new, and the
 -- statements above fill it on roots only), but clearing it first keeps a re-run from failing on a row
