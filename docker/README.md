@@ -426,6 +426,8 @@ Bind-mount a host directory at `/apps/<svc>/data/` to route each service's runti
 | Keycloak   | `/apps/keycloak/data/`  | Keycloak provider caches and the pre-processed realm import. Small but should persist to avoid slow cache rebuilds on restart and to retain the RSA-patched realm JSON across boots. |
 | MailHog    | —                       | No data path. MailHog holds messages in memory only; nothing is written to disk. |
 
+> **Who owns the data**: PostgreSQL runs as the `postgres` account (uid 101, gid 102) and Solr as `solr` (uid 999, gid 999), and each owns its data path. These ids are fixed in `docker/Dockerfile` and match the released images, because an upgrade starts a new image on the data an older one wrote. A bind-mounted `/apps/postgres/data/` or `/apps/solr/data/` that already holds data must be owned by those ids. If PostgreSQL cannot read its data directory, `start.sh` reports the data as corrupt.
+
 Key config files per service:
 
 | Service    | Primary config file                              |
