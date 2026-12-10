@@ -233,7 +233,7 @@ public class SearchServiceV3 extends NdexService  {
 		Client client = ClientBuilder.newBuilder().sslContext(sslContext).build();
 		
 		String prefix = Configuration.getInstance().getProperty("NeighborhoodQueryURL");
-		String param = preserveNodeCoordinates ? "&perserveCoordinates=true" : "";
+		String param = preserveNodeCoordinates ? "&preserveCoordinates=true" : "";
         WebTarget target = client.target(prefix + networkId + "/query?outputCX2=true" + param);
         Response response = target.request().post(Entity.entity(queryParameters, "application/json"));
         
@@ -331,7 +331,7 @@ public class SearchServiceV3 extends NdexService  {
 		queryEntity.put("edgeLimit", queryParameters.getEdgeLimit());
 		queryEntity */
 		String prefix = Configuration.getInstance().getProperty("NeighborhoodQueryURL");
-		String param = preserveNodeCoordinates ? "&perserveCoordinates=true" : "";
+		String param = preserveNodeCoordinates ? "&preserveCoordinates=true" : "";
         WebTarget target = client.target(prefix + networkId + "/interconnectquery?outputCX2=true" + param);
         Response response = target.request().post(Entity.entity(queryParameters, "application/json"));
         
@@ -552,7 +552,7 @@ public class SearchServiceV3 extends NdexService  {
 		
 		
 		String prefix = Configuration.getInstance().getProperty("NeighborhoodQueryURL");
-		String param = preserveNodeCoordinates ? "&perserveCoordinates=true" : "";
+		String param = preserveNodeCoordinates ? "&preserveCoordinates=true" : "";
         WebTarget target = client.target(prefix + networkId + "/interconnectquery?outputCX2=true" + param);
         Response response = target.request().post(Entity.entity(queryParameters, "application/json"));
         
