@@ -40,7 +40,7 @@ _wait_http() {
 
 case "${1:-}" in
   start)
-    # Block until dev-entrypoint.sh Phase 6 writes the ready sentinel.
+    # Block until dev-entrypoint.sh Phase 5 writes the ready sentinel.
     if [[ ! -f /tmp/ndex-dev-ready ]]; then
       echo "Waiting for devcontainer initialization to complete..."
       until [[ -f /tmp/ndex-dev-ready ]]; do

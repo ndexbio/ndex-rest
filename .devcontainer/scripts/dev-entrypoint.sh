@@ -19,7 +19,7 @@
 #   2  Wait for all services RUNNING (sentinel: /tmp/ndex-services-ready)
 #   3  First boot only: seed /apps/ndex/config/, generate NDEx DB credentials from
 #      /etc/pg.otp (written by start.sh --postgres), create ndex role/DB (with existence
-#      checks), install extensions as superuser, substitute all 8 __PLACEHOLDER__ values
+#      checks), install extensions as superuser, substitute all 9 __PLACEHOLDER__ values
 #      in ndex.properties.  Every boot: call schema_upgrade.sh to apply any pending SQL
 #      updates.
 #   4  Ensure NDEx data subdirectories exist; copy support files to NdexRoot/conf/.
@@ -35,6 +35,10 @@ echo "========================================================"
 echo ""
 
 # ── Phase 1: Start supporting services ───────────────────────────────────────
+# /tmp outlasts a container restart, so the sentinels of the previous run are still there.
+# Remove them, or Phase 2 passes at once and Phase 3 reaches the PostgreSQL that start.sh
+# runs only for its own setup and then stops ("the database system is shutting down").
+rm -f /tmp/ndex-services-ready /tmp/ndex-dev-ready
 echo "==> Starting support services (postgres, keycloak, solr, mailhog)..."
 echo "==> Core service output → /tmp/core-services.log"
 /usr/local/bin/start.sh --postgres --keycloak --solr --mailhog --disable-credential-removal \
@@ -66,7 +70,7 @@ echo " ready."
 
 # ── Phase 3: First-boot ndex.properties configuration / every-boot schema upgrade ──
 # On first boot: seed config, create role/DB (with existence checks + extension setup),
-# substitute all 8 placeholders in ndex.properties.
+# substitute all 9 placeholders in ndex.properties.
 # Every boot: call schema_upgrade.sh to apply any pending SQL updates.
 DB_HOST="127.0.0.1"
 DB_PORT="5432"
@@ -76,9 +80,10 @@ DB_USER="ndexserver"
 if [[ ! -f /apps/ndex/config/.initialized ]]; then
   echo "==> First boot — configuring NDEx..."
 
-  # Seed /apps/ndex/config/ from deploy image defaults.
+  # Seed /apps/ndex/config/ from the defaults of the runtime-base image. They are in
+  # /opt/defaults/ (docker/Dockerfile), the same place start.sh --ndex reads them from.
   mkdir -p /apps/ndex/config
-  cp -r /apps/ndex/default/config/. /apps/ndex/config/
+  cp -r /opt/defaults/ndex/config/. /apps/ndex/config/
 
   # Generate NDEx DB credentials from PG superuser password written by start.sh --postgres.
   # (start.sh --ndex is NOT called in devcontainer — Tomcat must not start alongside Jetty.)
@@ -121,7 +126,8 @@ SQL
   KC_PUBLIC_KEY=$(openssl x509 -in /apps/keycloak/config/cert.pem -pubkey -noout \
     | openssl rsa -pubin -pubout -outform DER | base64 -w 0)
 
-  # Substitute all 8 placeholders in ndex.properties.
+  # Substitute all 9 placeholders in ndex.properties. Keep this list the same as the
+  # placeholders in docker/apps/ndex/default/config/ndex.properties.
   sed -i "s|__NDEX_DB_URL__|jdbc:postgresql://${DB_HOST}:${DB_PORT}/${DB_NAME}|g" \
     /apps/ndex/config/ndex.properties
   sed -i "s|__NDEX_DB_USER__|${DB_USER}|g"                          /apps/ndex/config/ndex.properties
@@ -132,6 +138,8 @@ SQL
   sed -i "s|__NDEX_KEYCLOAK_ISSUER__|http://localhost:8085/realms/ndex|g" \
     /apps/ndex/config/ndex.properties
   sed -i "s|__NDEX_KEYCLOAK_PUBLIC_KEY__|${KC_PUBLIC_KEY}|g"        /apps/ndex/config/ndex.properties
+  # ndex-app is the client of the ndex realm (docker/apps/keycloak/default/config/ndex-realm.json).
+  sed -i "s|__NDEX_KEYCLOAK_CLIENT_ID__|ndex-app|g"                 /apps/ndex/config/ndex.properties
 
   touch /apps/ndex/config/.initialized
   echo "==> ndex.properties configured at /apps/ndex/config/ndex.properties"
