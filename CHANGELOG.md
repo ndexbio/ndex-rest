@@ -166,6 +166,12 @@ from the trash, and the shortcut an ownership transfer leaves behind.
   moved in the same way. Both accounts are now created with fixed ids before any package is
   installed (`postgres` 101:102, `solr` 999:999), the ids the released images have. No released
   image is affected; 3.0.9 was built before the packaging update. [#238](https://github.com/ndexbio/ndex-rest/issues/238)
+- **The dev container starts again.** Its start-up script read the NDEx configuration defaults from
+  a folder the image does not have, so `ndex.properties` was never created and the container exited
+  on first boot. It now reads them from `/opt/defaults/ndex/config/`, where the deploy image reads
+  them. It also sets `KEYCLOAK_CLIENT_ID`, which was left as an unfilled placeholder, and it no
+  longer runs ahead of PostgreSQL when the container is restarted. Only the dev container
+  (`.devcontainer/`) is affected; the deploy image is unchanged. [#254](https://github.com/ndexbio/ndex-rest/issues/254)
 
 ## [3.0.9] - 2026-10-30
 
