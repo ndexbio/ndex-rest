@@ -36,10 +36,8 @@ import java.net.URISyntaxException;
 import java.net.URLEncoder;
 import java.sql.SQLException;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
 
@@ -61,7 +59,6 @@ import org.ndexbio.common.models.dao.FolderDAO;
 import org.ndexbio.common.models.dao.NetworkDAO;
 import org.ndexbio.common.networkset.NetworkSetFolderServiceImpl;
 import org.ndexbio.common.models.dao.postgresql.PostgresNetworkDAO;
-import org.ndexbio.common.models.dao.postgresql.PostgresShortcutDAO;
 import org.ndexbio.common.models.dao.postgresql.RequestDAO;
 import org.ndexbio.common.models.dao.postgresql.UserDAO;
 import org.ndexbio.common.solr.SolrObjectFactory;
@@ -80,7 +77,6 @@ import org.ndexbio.model.object.Permissions;
 import org.ndexbio.model.object.Request;
 import org.ndexbio.model.object.RequestType;
 import org.ndexbio.model.object.ResponseType;
-import org.ndexbio.model.object.NdexShortcut;
 import org.ndexbio.model.object.User;
 import org.ndexbio.model.object.network.NetworkSummary;
 import org.ndexbio.rest.Configuration;
@@ -107,10 +103,12 @@ public class UserServiceV2 extends NdexService {
 
 	/** Mirrors NetworkSetServiceV2's preamble: these reads are a folder-backed compatibility shim. */
 	private static final String FOLDER_BACKED_NETWORKSET_DESC =
-			"DEPRECATED compatibility endpoint. The NDEx network set feature is retired: a network set id "
-			+ "is a **folder** id. This endpoint lists the user's v3 folders and maps them onto the legacy "
-			+ "NetworkSet representation, so existing v2 clients keep working unchanged. New development "
-			+ "should use GET /v3/users/{userid}/home and the /v3/files/folders endpoints.";
+			"DEPRECATED compatibility endpoint. The NDEx network set feature is retired. Every legacy "
+			+ "network set has been migrated to a **folder** with the same UUID, so a network set id is a "
+			+ "folder id. This endpoint lists the user's v3 folders and maps them onto the legacy "
+			+ "NetworkSet representation, so existing v2 clients keep working unchanged. Use the v3 API "
+			+ "functions to access these folders: GET /v3/users/{userid}/home and the /v3/files/folders "
+			+ "endpoints.";
 
 
 	private final SolrObjectFactory solrObjectFactory;
@@ -636,7 +634,7 @@ public class UserServiceV2 extends NdexService {
 	@GET
 	@Path("/{userid}/membership")
 	@Deprecated
-	@Operation(summary = "Get User's Membership", description = "Removed: the NDEx group feature is no longer supported (HTTP 501).", deprecated = true)
+	@Operation(summary = "Get User's Membership (REMOVED)", description = GROUPS_REMOVED_DESC, deprecated = true)
 	@Produces("application/json")
 	public Map<String,String> getMembershipInfo(
 				@PathParam("userid") final String userIdStr,
@@ -698,7 +696,7 @@ public class UserServiceV2 extends NdexService {
 	   @POST
 	   @Path("/{userid}/membershiprequest")
 	   @Deprecated
-	   @Operation(summary = "Create Membership Request", description = "Removed: the NDEx group feature is no longer supported (HTTP 501).", deprecated = true)
+	   @Operation(summary = "Create Membership Request (REMOVED)", description = GROUPS_REMOVED_DESC, deprecated = true)
 	   @Produces("text/plain")
 	    public Response createMembershipRequest(
 	    		@PathParam("userid") final String userIdStr,
@@ -820,7 +818,7 @@ public class UserServiceV2 extends NdexService {
 	   	@GET
 		@Deprecated
 		@Path("/{userid}/membershiprequest")
-		@Operation(summary = "Get a User's Membership Requests", description = "Removed: the NDEx group feature is no longer supported (HTTP 501).", deprecated = true)
+		@Operation(summary = "Get a User's Membership Requests (REMOVED)", description = GROUPS_REMOVED_DESC, deprecated = true)
 		@Produces("application/json")
 		public List<Request> getMembershipRequests (
 				 @PathParam("userid") String userIdStr,
@@ -833,7 +831,7 @@ public class UserServiceV2 extends NdexService {
 	   	@GET
 			@Path("/{userid}/membershiprequest/{requestid}")
 		@Deprecated
-		@Operation(summary = "Get a User's Membership Request by id", description = "Removed: the NDEx group feature is no longer supported (HTTP 501).", deprecated = true)
+		@Operation(summary = "Get a User's Membership Request by id (REMOVED)", description = GROUPS_REMOVED_DESC, deprecated = true)
 			@Produces("application/json")
 			public Request getMembershipRequestById(
 					 @PathParam("userid") String userIdStr,
@@ -845,7 +843,7 @@ public class UserServiceV2 extends NdexService {
 	   	@PUT
 		@Path("/{userid}/membershiprequest/{requestid}")
 		@Deprecated
-		@Operation(summary = "Respond to Membership Request", description = "Removed: the NDEx group feature is no longer supported (HTTP 501).", deprecated = true)
+		@Operation(summary = "Respond to Membership Request (REMOVED)", description = GROUPS_REMOVED_DESC, deprecated = true)
 		@Produces("application/json")
 		public void respondMembershipRequest(
 				 @PathParam("userid") String userIdStr,
@@ -920,7 +918,7 @@ public class UserServiceV2 extends NdexService {
 	   	@DELETE
 		@Path("/{userid}/membershiprequest/{requestid}")
 		@Deprecated
-		@Operation(summary = "Delete Membership Request", description = "Removed: the NDEx group feature is no longer supported (HTTP 501).", deprecated = true)
+		@Operation(summary = "Delete Membership Request (REMOVED)", description = GROUPS_REMOVED_DESC, deprecated = true)
 		@Produces("application/json")
 		public void deleteMembershipRequestById(
 					 @PathParam("userid") String userIdStr,
@@ -998,7 +996,20 @@ public class UserServiceV2 extends NdexService {
 	  	@GET
 		@Path("/{userid}/networksummary")
 	  	// @Deprecated
-		@Operation(summary = "[DEPRECATED] Get User's Account Page Networks", description = "DEPRECATED: Use /v3/users/{userid}/home instead. This is a function designed to support My Account pages in NDEx applications. It returns a list of NetworkSummary objects to display.")
+		@Operation(summary = "[DEPRECATED] Get User's Account Page Networks",
+				description = "DEPRECATED: Use /v3/users/{userid}/home instead. This is a function designed to support "
+				+ "My Account pages in NDEx applications. It returns a list of NetworkSummary objects: the networks "
+				+ "this user owns together with the networks shared directly with this user, most recently "
+				+ "modified first. The 'userid' must be the authenticated user's.\n\n"
+				+ "**Networks only.** The v2 API has no concept of folders or shortcuts, so this call never returns "
+				+ "a folder or a shortcut and does not follow a shortcut to the network it points at. A network the "
+				+ "user owns is listed whichever folder it is in. A network the user can reach only through a "
+				+ "shortcut, or only because a folder was shared with them, is not listed; use the v3 file "
+				+ "functions (/v3/users/{userid}/home, /v3/files) for those.\n\n"
+				+ "**Paging.** 'offset' and 'limit' apply to the whole list. With 'limit=0' (the default) every "
+				+ "network is returned and 'offset' is ignored. 'networkCount' from "
+				+ "GET /v2/user/{userid}/networkcount is the length of the unpaged list, so an 'offset' equal to "
+				+ "it returns an empty list.")
 		@Produces("application/json")
 		public List<NetworkSummary> getNetworkSummariesForMyAccountPage(
 						@PathParam("userid") String userIdStr,
@@ -1011,30 +1022,10 @@ public class UserServiceV2 extends NdexService {
 				throw new UnauthorizedOperationException("Userid has to be the same as the autheticated user's");
 			
 			try (PostgresNetworkDAO dao = new PostgresNetworkDAO()) {
-				List<NetworkSummary> result = dao.getNetworkSummariesForMyAccountPage(userId, offset, limit);
-				try (PostgresShortcutDAO shortcutDAO = new PostgresShortcutDAO();
-				     PostgresNetworkDAO networkDAO = new PostgresNetworkDAO()) {
-					List<NdexShortcut> shortcuts = shortcutDAO.listRootShortcutsOfUser(userId);
-					Set<UUID> seen = new HashSet<>();
-					for (NetworkSummary ns : result) {
-						seen.add(ns.getExternalId());
-					}
-					for (NdexShortcut shortcut : shortcuts) {
-						if (shortcut.getTargetType() == FileType.NETWORK && shortcut.getTarget() != null) {
-							UUID networkId = shortcut.getTarget();
-							if (!seen.contains(networkId)) {
-								try {
-									NetworkSummary ns = networkDAO.getNetworkSummaryById(networkId);
-									result.add(ns);
-									seen.add(networkId);
-								} catch (Exception e) {
-									// Ignore missing or inaccessible networks
-								}
-							}
-						}
-					}
-				}
-				return result;
+				// Networks only: the networks owned plus those shared directly, paged in SQL. v2 has no folders or shortcuts,
+				// so nothing is added from the shortcut or folder tables. Anything appended here would sit outside
+				// offset/limit and outside what getNumNetworksForMyAccountPage counts (issue #155).
+				return dao.getNetworkSummariesForMyAccountPage(userId, offset, limit);
 			} 
 					
 		}       	
@@ -1042,7 +1033,7 @@ public class UserServiceV2 extends NdexService {
 
 	  	@GET
 		@Path("/{userid}/networkcount")
-		@Operation(summary = "Get Number of Networks in User's account page", description = "This is a convenience function designed to support My Account pages in NDEx applications. The returned object tells the number of NetworkSummary and networkSet objects for this page. Note 'networkSetCount' counts the user's **home-root** v3 folders, since a network set id is a folder id; it always equals the unpaged length of GET /v2/user/{userid}/networksets. A folder nested inside another folder is not counted.")
+		@Operation(summary = "Get Number of Networks in User's account page", description = "This is a convenience function designed to support My Account pages in NDEx applications. The returned object tells the number of NetworkSummary and networkSet objects for this page. 'networkCount' is the length of the unpaged list GET /v2/user/{userid}/networksummary returns: the networks this user owns plus the networks shared directly with this user. Shortcuts, and the networks they point at, are not counted. Note 'networkSetCount' counts the user's **home-root** v3 folders, since a network set id is a folder id; it always equals the unpaged length of GET /v2/user/{userid}/networksets. A folder nested inside another folder is not counted.")
 		@Produces("application/json")
 		public Map<String,Integer> getNumNetworksForMyAccountPage(
 						 @PathParam("userid") String userIdStr

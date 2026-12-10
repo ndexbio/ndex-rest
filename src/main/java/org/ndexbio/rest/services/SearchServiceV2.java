@@ -187,7 +187,7 @@ public class SearchServiceV2 extends NdexService {
 	@AuthenticationNotRequired
 	@Path("/group")
 	@Deprecated
-	@Operation(summary = "Search Groups", description = "Removed: the NDEx group feature is no longer supported (HTTP 501).", deprecated = true)
+	@Operation(summary = "Search Groups (REMOVED)", description = GROUPS_REMOVED_DESC, deprecated = true)
 	@Produces("application/json")
 	public SolrSearchResult<Group> findGroups(SimpleQuery simpleQuery,
 			@DefaultValue("0") @QueryParam("start") int skipBlocks,

@@ -440,7 +440,7 @@ public class UserService extends NdexService {
 	@Deprecated
 	@Path("/{userid}/group/{permission}/{start}/{size}")
 	@Produces("application/json")
-	@Operation(summary = "Get a User's Group Memberships", description = "Removed: the NDEx group feature is no longer supported (HTTP 501).", deprecated = true)
+	@Operation(summary = "Get a User's Group Memberships (REMOVED)", description = GROUPS_REMOVED_DESC, deprecated = true)
 	public List<Membership> getUserGroupMemberships(
 			@PathParam("userid")	final String userIdStr,
 			@PathParam("permission") final String permissions ,
@@ -716,7 +716,7 @@ public class UserService extends NdexService {
 	@Deprecated
 	@Path("/membership/group/{groupid}")
 	@Produces("application/json")
-	@Operation(summary = "Get a User's Permission on a Group", description = "Removed: the NDEx group feature is no longer supported (HTTP 501).", deprecated = true)
+	@Operation(summary = "Get a User's Permission on a Group (REMOVED)", description = GROUPS_REMOVED_DESC, deprecated = true)
 	public Permissions getGroupMembership(
 				@PathParam("groupid") final String groupId) {
 		throw notImplemented("The NDEx group feature has been removed.");
