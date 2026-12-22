@@ -60,7 +60,11 @@ public class PagingParameters {
 	/** Page size applied by {@link #getSize()} when the request omits {@code size}. */
 	public static final int DEFAULT_SIZE = 100;
 
-	/** A {@code size} meaning "no cap — return every matching row". Any non-positive value means this. */
+	/**
+	 * A {@code size} meaning "no cap — return every matching row". Any non-positive value means this
+	 * on the listings. File search is the exception: there a non-positive value asks Solr for
+	 * {@code DefaultMaxSearchResultRows} rows, which its own description states.
+	 */
 	public static final int UNBOUNDED_SIZE = -1;
 
 	@QueryParam("start")
@@ -130,10 +134,17 @@ public class PagingParameters {
 	// lists everything by default, tells the caller to pass -1 for "all rows": a client validating
 	// its request against the document refused a request the server accepts. An upper bound is a
 	// separate decision (issue #266).
+	//
+	// "Unless the endpoint's description states a limit" is there for file search. This text is
+	// published on every endpoint that binds this class, and POST /v3/search/files does not return
+	// every match for a non-positive size: Solr is asked for DefaultMaxSearchResultRows rows. The
+	// search description states that limit. Without the qualifier the document promised every match
+	// there, and a client could take a cut-off result for the whole of it.
 	@Parameter(name = "size", in = ParameterIn.QUERY,
 			description = "Maximum number of results to return per page. When the request omits it, "
 			+ "the endpoint's own default applies (100 unless its description says otherwise). "
-			+ "A non-positive value requests every matching row.")
+			+ "A non-positive value requests every matching row, unless the endpoint's description "
+			+ "states a limit for it.")
 	public void setSize(int size) {
 		this.rawSize = Integer.toString(size);
 	}

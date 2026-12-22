@@ -250,10 +250,21 @@ from the trash, and the shortcut an ownership transfer leaves behind.
   - The Swagger description of the folder listing said such a value was answered with `404`. That
   was true of the unit tests, not of a deployed server; the text now says `400`.
 - **The OpenAPI document no longer declares `minimum: 1` for `size`** on the same three endpoints.
-  The descriptions tell a caller to pass `-1`, or any non-positive value, for every item, and the
-  server accepts it, but a client that validates its request against the document refused that
-  request before sending it. Only the document changed. Whether `size` should have an upper bound
-  is a separate question ([#266](https://github.com/ndexbio/ndex-rest/issues/266)).
+  The descriptions of the two listings tell a caller to pass `-1`, or any non-positive value, for
+  every item, and the server accepts it, but a client that validates its request against the
+  document refused that request before sending it. Only the document changed. Whether `size`
+  should have an upper bound is a separate question
+  ([#266](https://github.com/ndexbio/ndex-rest/issues/266)).
+  - **File search is the exception, and its description now says so.** On `POST /v3/search/files`
+  a non-positive `size` does not return every match: the search index is asked for at most
+  `DefaultMaxSearchResultRows` rows, a server setting that is 100,000 unless configured otherwise.
+  The description of `size`, which the three endpoints share, said "requests every matching row"
+  there too, so a caller could take a cut-off result for the complete one. The search description
+  now states the limit and points to `numFound`, the total hit count in the response, for telling
+  that more remains. The shared description now ends "unless the endpoint's description states a
+  limit for it".
+  - What search does is unchanged. Whether it should refuse a non-positive `size` is part of #266.
+  Found in review of [#167](https://github.com/ndexbio/ndex-rest/issues/167).
 
 ## [3.0.9] - 2026-10-30
 

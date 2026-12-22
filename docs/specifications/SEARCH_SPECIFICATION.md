@@ -76,7 +76,19 @@ flagged with the node attribute `querynode`. See
     visibility: Optional. Narrows results to one partition. (PUBLIC, PRIVATE) (default: unset, meaning everything the caller may see). PRIVATE requires authentication; UNLISTED is rejected with 400.
     type: Optional. Supports filtering results by type (NETWORK, SHORTCUT, FOLDER) (default: unset, meaning all)
 	start: Optional. Starting index for pagination (default: 0)
-	size: Optional. Number of results per page (default: 100)
+	size: Optional. Number of results per page (default: 100). A non-positive value (for example -1)
+          does not return every match; see the NOTE on `size` below.
+
+	NOTE: A non-positive `size` does not mean "every match" on this endpoint, unlike on the folder
+          and shared-with-me listings. The search index is asked for at most
+          `DefaultMaxSearchResultRows` rows, a server setting that is 100,000 unless configured
+          otherwise. `numFound` in the response is the total hit count; when it is larger than the
+          number of files returned, request the rest with `start`. A positive `size` is passed to
+          the index as it is, so the setting is not an upper bound on `size`. Whether a non-positive
+          `size` should be refused, and whether `size` should have a maximum, is undecided
+          ([#266](https://github.com/ndexbio/ndex-rest/issues/266)). Until it is decided the
+          behaviour is documented as it is, not changed: a caller may already depend on it.
+
 	Response:
 
 	200 OK: FileSearchResult with matching files

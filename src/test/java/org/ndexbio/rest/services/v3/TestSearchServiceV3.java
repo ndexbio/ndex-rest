@@ -287,10 +287,10 @@ public class TestSearchServiceV3 {
      * that they are still published as integers, which is what a generated client relies on.</p>
      *
      * <p>size has no minimum. It used to declare 1, with a test here asserting it so that 0 would not
-     * be advertised as an ordinary page size. But -1 is the documented way to ask for every row, and
-     * a client that validates its request against the document refused that request before sending
-     * it. The description is what says a non-positive value is special; the schema now only says
-     * what the server accepts. An upper bound is a separate decision (issue #266).</p>
+     * be advertised as an ordinary page size. But -1 is the documented way to ask a listing for
+     * every row, and a client that validates its request against the document refused that request
+     * before sending it. The description is what says a non-positive value is special; the schema
+     * now only says what the server accepts. An upper bound is a separate decision (issue #266).</p>
      */
     @Test
     public void pagingParametersAreDocumentedAsIntegersAndSizeHasNoMinimum() {
@@ -323,6 +323,40 @@ public class TestSearchServiceV3 {
                 size.getDescription().contains("100"));
         Assert.assertTrue("size description should say what a non-positive value means",
                 size.getDescription().contains("non-positive"));
+    }
+
+    /**
+     * File search does not return every match for a non-positive size: Solr is asked for
+     * DefaultMaxSearchResultRows rows (NFSIndexManager.configureQuery, pinned by the
+     * testConfigureQuery_ZeroOrNegativeLimit_UsesDefault tests). The description of size is shared
+     * with the listings, where a non-positive value does return everything, and it used to promise
+     * "every matching row" here as well. A client that believed it could take a cut-off result for
+     * the whole of it. So the shared text must leave room for a limit, and this endpoint must state
+     * its own and say how to tell that more remains. Only the document is checked: what search does
+     * with a non-positive size is a decision for issue #266.
+     */
+    @Test
+    public void searchFilesDocumentsThatANonPositiveSizeIsLimited() {
+        io.swagger.v3.oas.models.Operation searchFiles =
+                new io.swagger.v3.jaxrs2.Reader(new io.swagger.v3.oas.models.OpenAPI())
+                        .read(SearchServiceV3.class).getPaths().get("/v3/search/files").getPost();
+
+        String sizeDescription = null;
+        for (io.swagger.v3.oas.models.parameters.Parameter parameter : searchFiles.getParameters()) {
+            if ("size".equals(parameter.getName())) sizeDescription = parameter.getDescription();
+        }
+        Assert.assertNotNull("size must be documented", sizeDescription);
+        Assert.assertTrue("the shared size description must not promise every row on every endpoint: "
+                + sizeDescription,
+                sizeDescription.contains("unless the endpoint's description states a limit"));
+
+        String description = searchFiles.getDescription();
+        Assert.assertTrue("search must say a non-positive size does not return every match: " + description,
+                description.contains("non-positive size") && description.contains("does not return every match"));
+        Assert.assertTrue("search must name the setting that limits it: " + description,
+                description.contains("DefaultMaxSearchResultRows"));
+        Assert.assertTrue("search must say where the total is, so a caller can tell more remains: "
+                + description, description.contains("numFound"));
     }
 
     /**

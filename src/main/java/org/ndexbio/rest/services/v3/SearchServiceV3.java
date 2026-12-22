@@ -587,6 +587,14 @@ public class SearchServiceV3 extends NdexService  {
 
 			Visibility, start and size are query parameters, documented below.
 
+			Paging:
+			- size defaults to 100 when the request omits it.
+			- **A non-positive size (for example -1) does not return every match on this endpoint.**
+			  It returns at most the number of rows the server is configured with (the
+			  `DefaultMaxSearchResultRows` setting, 100,000 unless the server sets another value).
+			- The response carries the total hit count in `numFound`. When it is larger than the
+			  number of files returned, request the rest with start.
+
 			An optional `permission` in the request body narrows results to the files the caller
 			holds at least that level on. Omit it, or send READ, for everything they can read; send
 			WRITE or ADMIN for what they can change. An anonymous caller holds no permission on
@@ -633,6 +641,9 @@ public class SearchServiceV3 extends NdexService  {
     		query.setAccountName(	query.getAccountName().toLowerCase());
 
 		SearchProvider search = searchProviderFactory.getSearchProvider();
+		// A non-positive size is passed on as it is, and Solr is then asked for
+		// DefaultMaxSearchResultRows rows rather than for every match. The description above says so.
+		// Whether to refuse such a size instead is undecided (issue #266), so it is left alone here.
 		return search.searchFiles(query, visibilityType, user, paging.getStart(), paging.getSize());
 	}
 }
