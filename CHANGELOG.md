@@ -180,6 +180,12 @@ from the trash, and the shortcut an ownership transfer leaves behind.
   them. It also sets `KEYCLOAK_CLIENT_ID`, which was left as an unfilled placeholder, and it no
   longer runs ahead of PostgreSQL when the container is restarted. Only the dev container
   (`.devcontainer/`) is affected; the deploy image is unchanged. [#254](https://github.com/ndexbio/ndex-rest/issues/254)
+- **`POST /v3/users/signin` could not be called from Swagger UI.** The endpoint's documentation did
+  not name the media type of its request body, so the OpenAPI document listed the body as `*/*`.
+  Swagger UI sent that as the `Content-Type`, and the server answered `500` ("Unable to get boundary
+  for multipart"). The document now lists the body as `application/json` and describes it: a JSON
+  object with the ID token in a required `idToken` field. Only the documentation changed; the
+  server reads the same requests as before. [#170](https://github.com/ndexbio/ndex-rest/issues/170)
 
 ## [3.0.9] - 2026-10-30
 
