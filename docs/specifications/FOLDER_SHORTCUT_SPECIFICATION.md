@@ -666,7 +666,17 @@ Mark endpoints as deprecated in code and in swagger documentation
 List as deprecated in code and in swagger, but return same thing as **GET** `/v3/folders/{userid}/home`
 
 **GET** `/v2/user/{userid}/networksummary`  
-List as deprecated in code and in swagger, but return same thing as **GET** `/v3/users/{userid}/home`
+List as deprecated in code and in swagger. Returns **networks only**: the networks the user owns (in
+whichever folder) plus the networks shared directly with the user, with `offset`/`limit` applied to the
+whole list. It does not read the shortcut or folder tables, so it never returns a folder or a shortcut
+and does not follow a shortcut to its target. **GET** `/v2/user/{userid}/networkcount` counts the same
+list.
+
+> Decision (3.1.0, [#155](https://github.com/ndexbio/ndex-rest/issues/155)): this replaces the earlier
+> intent to return the same thing as **GET** `/v3/users/{userid}/home`. v2 has no concept of folders or
+> shortcuts, so v2 callers see neither. The 3.0.x implementation appended the targets of the user's
+> root-level shortcuts after the paged query; those rows fell outside `offset`/`limit` and outside
+> `networkCount`, which made paging unreliable.
 
 **POST** `/v2/search/network`
 **POST** `/v2/search/network/genes`  

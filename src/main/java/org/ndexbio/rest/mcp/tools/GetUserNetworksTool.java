@@ -31,6 +31,9 @@ import io.modelcontextprotocol.spec.McpSchema.Tool;
  * MCP tool: get_user_networks
  *
  * Delegates to UserServiceV2.getNetworkSummariesForMyAccountPage() via direct in-process call.
+ * That v2 function lists networks only (owned, plus shared directly with the user) and pages the
+ * whole list; it does not read the shortcut or folder tables. The tool description says so because
+ * an agent would otherwise expect shortcut targets here, as earlier 3.x builds returned them.
  * The endpoint enforces that the requested user UUID matches the logged-in user, so the tool
  * derives the UUID from the authenticated User attribute — no userId input is accepted.
  * Authentication is required; the caller can only retrieve their own networks.
@@ -43,12 +46,21 @@ public class GetUserNetworksTool {
     static final String TOOL_NAME = "get_user_networks";
 
     private static final String TOOL_DESCRIPTION =
-        "Retrieve the list of network summaries for the currently authenticated user's account page. " +
-        "Use when enumerating the caller's owned and shortcut-linked networks — for example, to " +
+        "Retrieve the list of network summaries for the currently authenticated user's account page: " +
+        "the networks the caller owns and the networks shared directly with the caller, most " +
+        "recently modified first. Use when enumerating the caller's networks — for example, to " +
         "discover a network UUID before performing an update, download, or sharing operation. " +
         "Read-only; authentication is required and returns a 401 Unauthorized error if the caller " +
-        "is not authenticated. Results include shortcut-linked networks that do not appear in the " +
-        "direct ownership list.\n\n" +
+        "is not authenticated.\n\n" +
+        "Networks only. This tool is built on a deprecated v2 function, and v2 has no concept of " +
+        "folders or shortcuts: the result never contains a folder or a shortcut, and a shortcut is " +
+        "not followed to the network it points at. A network the caller owns is listed whichever " +
+        "folder it is in. A network the caller can reach only through a shortcut, or only because " +
+        "a folder was shared with them, is not listed. Use get_folder (mode 'browse', folderId " +
+        "'home' for the top level) to see folders and shortcuts.\n\n" +
+        "offset and limit apply to the whole list. The total is networkCount from get_user_info; " +
+        "with a limit, an offset at or past the total returns an empty list. Without a limit " +
+        "(omitted or 0) every network is returned and offset is ignored.\n\n" +
         "## Examples\n\n" +
         "Example 1 — List all networks (no pagination):\n" +
         "Prompt: 'Show me all my networks'\n" +

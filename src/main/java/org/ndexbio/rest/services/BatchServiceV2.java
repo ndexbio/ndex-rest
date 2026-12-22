@@ -131,7 +131,7 @@ public class BatchServiceV2 extends NdexService {
 	@AuthenticationNotRequired
 	@Path("/group")
 	@Deprecated
-	@Operation(summary = "Get Groups By UUIDs", description = "Removed: the NDEx group feature is no longer supported (HTTP 501).", deprecated = true)
+	@Operation(summary = "Get Groups By UUIDs (REMOVED)", description = GROUPS_REMOVED_DESC, deprecated = true)
 	@Produces("application/json")
 	public List<Group> getGroupsByUUIDs(List<String> groupIdStrs) {
 		throw notImplemented("The NDEx group feature has been removed.");

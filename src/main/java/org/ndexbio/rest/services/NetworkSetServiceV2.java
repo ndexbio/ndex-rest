@@ -62,11 +62,12 @@ public class NetworkSetServiceV2 extends NdexService {
 	 * compatibility shim over folders, so the divergences below read as consequences rather than bugs.
 	 */
 	private static final String FOLDER_BACKED_DESC =
-			"DEPRECATED compatibility endpoint. The NDEx network set feature is retired: a network set id "
-			+ "is a **folder** id. This endpoint operates on v3 folders and shortcuts internally and maps "
-			+ "the result back onto the legacy NetworkSet representation, so existing v2 clients keep "
-			+ "working unchanged. New development should use the v3 folder endpoints (/v3/files/folders, "
-			+ "/v3/files/shortcuts, /v3/files/sharing).";
+			"DEPRECATED compatibility endpoint. The NDEx network set feature is retired. Every legacy "
+			+ "network set has been migrated to a **folder** with the same UUID, so a network set id is a "
+			+ "folder id. This endpoint operates on v3 folders and shortcuts internally and maps the result "
+			+ "back onto the legacy NetworkSet representation, so existing v2 clients keep working "
+			+ "unchanged. Use the v3 API functions to access these folders: /v3/files/folders, "
+			+ "/v3/files/shortcuts and /v3/files/sharing.";
 
 	/** Legacy fields with no folder equivalent, appended where they apply. */
 	private static final String NETWORKSET_LIMITS_DESC =

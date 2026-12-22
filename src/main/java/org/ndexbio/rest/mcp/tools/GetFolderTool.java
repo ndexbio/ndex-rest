@@ -61,6 +61,10 @@ public class GetFolderTool {
         "Returns an error response if the folder is not found, the caller lacks read permission, " +
         "or the mode value is unrecognized; a 401 Unauthorized error response is returned when " +
         "authentication is required but not present.\n\n" +
+        "Legacy groups and network sets are folders now. Each was converted to a folder with the " +
+        "same UUID, holding a shortcut to each of its networks, so a group or network set UUID is " +
+        "accepted as folderId. Browse it to reach the group's networks: each one is listed as a " +
+        "shortcut whose attributes.target is the network's UUID.\n\n" +
         "## Examples\n\n" +
         "Example 1 — List all folders owned by the current user:\n" +
         "Prompt: 'Show me my NDEx folders'\n" +

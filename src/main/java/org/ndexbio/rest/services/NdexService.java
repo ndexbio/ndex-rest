@@ -84,6 +84,25 @@ import org.slf4j.LoggerFactory;
 public abstract class NdexService
 {
 	public static final String NdexZipFlag = "NdexZipped";
+
+	/**
+	 * Swagger description shared by every endpoint of the removed group feature, v1 and v2, in
+	 * whichever service it lives. One constant so they cannot drift apart: a reader landing on any of
+	 * them has to learn both that the call answers 501 and where the group's data went.
+	 *
+	 * <p>It says REMOVED, not deprecated, on purpose. A deprecated endpoint (a network set one, say)
+	 * still does its job; these do nothing but answer 501. OpenAPI has no "removed" flag, so the
+	 * operations carry {@code deprecated = true} and the summary and this text say the rest.</p>
+	 */
+	protected static final String GROUPS_REMOVED_DESC =
+			"**REMOVED, not just deprecated.** The NDEx group feature no longer exists, and this call "
+			+ "always answers HTTP 501 (Not Implemented) whatever is sent to it. It stays registered only "
+			+ "so that an old client gets a 501 instead of a 404. Every legacy group has been "
+			+ "migrated to a **folder** with the same UUID, so a stored group id is a valid folder id. The "
+			+ "folder holds a shortcut to each network the group could access. Use the v3 API functions to "
+			+ "access it: GET /v3/files/folders/{folderid} for the folder, "
+			+ "GET /v3/files/folders/{folderid}/list for its contents, and the /v3/files/sharing endpoints "
+			+ "for who it is shared with.";
 	
     protected HttpServletRequest _httpRequest;
     private static OAuthAuthenticator oauthAuthenticator = null;

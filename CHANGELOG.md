@@ -53,6 +53,32 @@ folder is restored in the same request goes back inside that folder. It previous
 folder unless the folder happened to be listed first.
 - **`DELETE /v2/network/{networkid}` detaches the network from its folder.** A network deleted through
 v2 is not in the trash and cannot be restored. See Fixed.
+- **`GET /v2/user/{userid}/networksummary` returns networks only**: the networks the user owns, in
+whichever folder, plus the networks shared directly with the user. It no longer adds the networks that
+the user's root-level shortcuts point at. v2 has no concept of folders or shortcuts, so v2 callers see
+neither; use `GET /v3/users/{userid}/home` and the `/v3/files` endpoints for those. See Fixed.
+  - A network the user can reach only through a shortcut, or only through a folder shared with them,
+  is not in this list.
+  - `networkCount` from `GET /v2/user/{userid}/networkcount` is unchanged. It already counted exactly
+  this list.
+  - The MCP `get_user_networks` tool is built on this endpoint and changes the same way. Its
+  description and the MCP manifest now say so. The manifest also states that the v2 functions for
+  networks and network sets are deprecated, and the group functions removed, in favour of the v3
+  file functions.
+- **The Swagger descriptions of the network set and group endpoints say where the data went.** Every
+legacy network set and group was migrated to a folder with the same UUID, so an id a client stored is
+a valid folder id, and the descriptions now say so and point at the v3 functions that read it
+(`/v3/files/folders`, `/v3/files/sharing`). Documentation only: the network set endpoints still work
+as before and the group endpoints still answer `501`.
+  - The two are worded differently on purpose. Network set endpoints are **deprecated**: they work.
+  Group endpoints are **removed**: all 32 of them, v1 and v2, do nothing but answer `501`. Their
+  summaries now end in "(REMOVED)" and they share one description that says so first, because
+  Swagger can only flag them as deprecated, which reads as "still works".
+  - The group text used to say only that the feature was removed, which left a caller with a stored
+  group id nowhere to go.
+  - The MCP manifest and the `get_folder` tool description say the same for MCP clients: a legacy
+  group (or network set) UUID is a folder id, browsing it lists the group's networks as shortcuts,
+  and a shortcut's `attributes.target` is the network's UUID.
 - **Moving an item to the trash and restoring it no longer changes its modification time.** A
 restored folder, network or shortcut reports the modification time it had before it was deleted, and
 so does everything that went to the trash with a folder. See Fixed.
@@ -108,6 +134,12 @@ with no content. The upgrade detaches the ones it can identify.
   time; the two cases cannot be told apart. Restoring that folder still brings the network back empty.
 - **`DELETE /v3/files/trash/{uuid}` answered `500` for an id that is not in the trash.** It now
 answers `404`, as documented.
+- **`GET /v2/user/{userid}/networksummary` could not be paged for a user with root-level shortcuts to
+networks** ([#155](https://github.com/ndexbio/ndex-rest/issues/155)). The networks those shortcuts
+point at were appended after the paged query, so they ignored `offset` and `limit`, came back on every
+page and were not in `networkCount`; an `offset` past the end still returned rows. They were also
+returned without checking that the user could still read them. The MCP `get_user_networks` tool had
+the same problem.
 - **Permanently deleting a network that is in a Cytoscape Web workspace failed** with a server error.
 - **`preserveCoordinates=true` had no effect on
 `POST /v3/search/networks/{networkId}/interconnectquery`.** The server passed the option to the NDEx

@@ -406,8 +406,18 @@ body (previously unspecified):
   response model changed from `List<NetworkSummary>` to **`List<FileItemSummary>`** — it now
   returns networks, folders, and shortcuts. This is a breaking response-shape change for v2
   clients of this endpoint.
-- **`GET /v2/user/{userid}/networksummary`** (account-page networks) is deprecated and may now
-  return additional entries (networks referenced by the user's root shortcuts are folded in).
+- **`GET /v2/user/{userid}/networksummary`** (account-page networks) is deprecated (use
+  `/v3/users/{userid}/home`). It returns **networks only**, as it did in 2.x: the networks the user
+  owns, in whichever folder, plus the networks shared directly with the user. It never returns a
+  folder or a shortcut and does not follow a shortcut to its target. `offset` and `limit` apply to the
+  whole list, and `networkCount` from `GET /v2/user/{userid}/networkcount` is its unpaged length.
+  - v2 has no concept of folders or shortcuts, so a v2 client sees neither. A network the user can
+    reach only through a shortcut, or only through a folder shared with them, is not listed here;
+    use the v3 file endpoints for those.
+  - 3.0.x releases also appended the networks that the user's root-level shortcuts point at. Those
+    rows ignored `offset` and `limit`, repeated on every page and were not in `networkCount`, so a
+    client could not page to the end of the list
+    ([#155](https://github.com/ndexbio/ndex-rest/issues/155)). 3.1.0 no longer appends them.
 
 ### DOI requests (`POST /v2/admin/request` with `type=DOI`)
 
