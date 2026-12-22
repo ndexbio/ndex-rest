@@ -334,6 +334,11 @@ public class TestSearchServiceV3 {
      * the whole of it. So the shared text must leave room for a limit, and this endpoint must state
      * its own and say how to tell that more remains. Only the document is checked: what search does
      * with a non-positive size is a decision for issue #266.
+     *
+     * <p>How to tell is checked as well, because the first wording got it wrong: it said to ask for
+     * more whenever numFound exceeded the number of files on the page. That holds on the first page
+     * only. With 150 matches, start=100 returns the last 50, and 150 is still more than 50. The rule
+     * has to count the offset, and has to name the empty page as an end.</p>
      */
     @Test
     public void searchFilesDocumentsThatANonPositiveSizeIsLimited() {
@@ -357,6 +362,12 @@ public class TestSearchServiceV3 {
                 description.contains("DefaultMaxSearchResultRows"));
         Assert.assertTrue("search must say where the total is, so a caller can tell more remains: "
                 + description, description.contains("numFound"));
+        // The description is a text block, so its line breaks are part of the string.
+        String flowed = description.replaceAll("\\s+", " ");
+        Assert.assertTrue("the test for more results must count the offset: " + flowed,
+                flowed.contains("start plus the number of files returned is less than `numFound`"));
+        Assert.assertTrue("an empty page must be named as an end: " + flowed,
+                flowed.contains("A page with no files also ends the listing"));
     }
 
     /**

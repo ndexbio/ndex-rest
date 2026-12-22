@@ -592,8 +592,13 @@ public class SearchServiceV3 extends NdexService  {
 			- **A non-positive size (for example -1) does not return every match on this endpoint.**
 			  It returns at most the number of rows the server is configured with (the
 			  `DefaultMaxSearchResultRows` setting, 100,000 unless the server sets another value).
-			- The response carries the total hit count in `numFound`. When it is larger than the
-			  number of files returned, request the rest with start.
+			- `numFound` in the response is the total number of matches of the whole search, not
+			  the number on the page. More remain while start plus the number of files returned is
+			  less than `numFound`. Comparing `numFound` with the page alone is only right for the
+			  first page: with 150 matches, start=100 returns the last 50.
+			- To read every match, add the number of files returned to start and ask again. Stop
+			  when that sum reaches `numFound`. A page with no files also ends the listing, whatever
+			  `numFound` says.
 
 			An optional `permission` in the request body narrows results to the files the caller
 			holds at least that level on. Omit it, or send READ, for everything they can read; send

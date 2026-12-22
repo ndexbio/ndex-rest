@@ -82,12 +82,19 @@ flagged with the node attribute `querynode`. See
 	NOTE: A non-positive `size` does not mean "every match" on this endpoint, unlike on the folder
           and shared-with-me listings. The search index is asked for at most
           `DefaultMaxSearchResultRows` rows, a server setting that is 100,000 unless configured
-          otherwise. `numFound` in the response is the total hit count; when it is larger than the
-          number of files returned, request the rest with `start`. A positive `size` is passed to
-          the index as it is, so the setting is not an upper bound on `size`. Whether a non-positive
-          `size` should be refused, and whether `size` should have a maximum, is undecided
+          otherwise. A positive `size` is passed to the index as it is, so the setting is not an
+          upper bound on `size`. Whether a non-positive `size` should be refused, and whether `size`
+          should have a maximum, is undecided
           ([#266](https://github.com/ndexbio/ndex-rest/issues/266)). Until it is decided the
           behaviour is documented as it is, not changed: a caller may already depend on it.
+
+	NOTE: Reading every match. `numFound` in the response is the total hit count of the whole search,
+          not the count on the page, so comparing it with the page alone is only right for the first
+          page. More matches remain while `start` plus the number of files returned is less than
+          `numFound`. With 150 matches, `start=100` returns the last 50: 100 + 50 is not less than
+          150, so that page is the end, although 150 is more than 50. To read every match, add the
+          number of files returned to `start` and ask again. Stop when that sum reaches `numFound`.
+          A page with no files also ends the listing, whatever `numFound` says.
 
 	Response:
 
