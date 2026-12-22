@@ -41,6 +41,10 @@ import com.fasterxml.jackson.core.JsonParseException;
 import com.fasterxml.jackson.databind.JsonMappingException;
 
 import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.media.Content;
+import io.swagger.v3.oas.annotations.media.Schema;
+import io.swagger.v3.oas.annotations.media.SchemaProperty;
+import io.swagger.v3.oas.annotations.parameters.RequestBody;
 
 
 @Path("/v3/users")
@@ -76,7 +80,19 @@ public class UserServicesV3 extends NdexService {
 	@NdexOpenFunction
 	@PermitAll
 	@Path("/signin")
-	@Operation(summary = "Sign In with ID Token", description = "Authenticate a user using an OpenID Connect ID token. If the user doesn't exist, a new account will be created automatically.")
+	@Operation(summary = "Sign In with ID Token",
+			description = "Authenticate a user using an OpenID Connect ID token. If the user doesn't exist, a new account will be created automatically.<br/><br/>"
+					+ "The token goes in the `idToken` field of a JSON object, sent as `application/json`.",
+			requestBody = @RequestBody(description = "A JSON object holding the ID token in its `idToken` field", required = true,
+					content = @Content(mediaType = "application/json",
+							schema = @Schema(type = "object", requiredProperties = "idToken", example = "{\"idToken\": \"<YOUR TOKEN>\"}"),
+							schemaProperties = @SchemaProperty(name = "idToken",
+									schema = @Schema(type = "string", description = "The OpenID Connect ID token of the user signing in")))))
+	// The media type is named in @Content above, which only the OpenAPI document reads. Without it
+	// the body is listed as */*, and Swagger UI then sends "Content-Type: */*", which the server
+	// cannot read as JSON (issue #170). Do not move it to @Consumes("application/json"): that fixes
+	// the document too, but it makes the server refuse text/json and application/*+json bodies with
+	// 415, which it has always read as JSON.
 	@Produces("application/json")
   	
 	public User signInByIdToken(
