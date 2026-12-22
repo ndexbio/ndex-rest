@@ -171,8 +171,6 @@ public interface NetworkDAO extends AutoCloseable {
      */
     void deleteNetworkPermanently(UUID networkId, UUID userId) throws SQLException, NdexException;
     
-    List<FileItemSummary> listSharedNetworks(UUID userId) throws SQLException;
-    
     List<FileItemSummary> listNetworksSharedBySpecificUser(UUID userId, UUID ownerId, boolean compact) throws SQLException;
         
     void rollback() throws SQLException;

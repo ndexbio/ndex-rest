@@ -2320,63 +2320,8 @@ public class PostgresNetworkDAO extends NdexDBDAO implements NetworkDAO {
 		}
 	}
 
-	public List<FileItemSummary> listSharedNetworks(UUID userId) throws SQLException {
-		String sql = "SELECT n.\"UUID\", n.name, n.modification_time, n.updated_by, n.description, n.edgecount, n.visibility, n.owneruuid, n.owner, "
-		            + "n.readonly, n.error, n.warnings, n.iscomplete, n.is_validated, n.ndexdoi, n.certified, nm.permission_type " +
-		            "FROM user_network_membership nm " +
-		            "JOIN network n ON n.\"UUID\" = nm.network_id " +
-		            "WHERE nm.user_id=? " +
-		            "  AND n.owneruuid<>? " +
-		            "  AND n.is_deleted=false";
-		
-		List<FileItemSummary> result = new ArrayList<>();
-		try (PreparedStatement pst = db.prepareStatement(sql)) {
-			pst.setObject(1, userId);
-			pst.setObject(2, userId);
-			try (ResultSet rs = pst.executeQuery()) {
-				while (rs.next()) {
-					FileItemSummary networkSummary = new FileItemSummary();
-                    networkSummary.setUuid((UUID) rs.getObject(1));
-                    networkSummary.setType(FileType.NETWORK);
-					networkSummary.setName(rs.getString(2));
-					networkSummary.setModificationTime(rs.getTimestamp(3));
-					networkSummary.setUpdatedBy(rs.getString(4));
-
-					Map<String, Object> attr = new HashMap<>();
-					attr.put("description", rs.getString("description"));
-
-					networkSummary.setIsReadOnly(rs.getBoolean("readonly"));
-					networkSummary.setErrorMessage(rs.getString("error"));
-
-					Array warningsArray = rs.getArray("warnings");
-					if (warningsArray != null) {
-						try {
-							networkSummary.setWarnings(Arrays.asList((String[]) warningsArray.getArray()));
-						} finally {
-							warningsArray.free();
-						}
-					}
-					networkSummary.setIsCompleted(rs.getBoolean("iscomplete"));
-					networkSummary.setIsValid(rs.getBoolean("is_validated"));
-					networkSummary.setDoi(rs.getString("ndexdoi"));
-					networkSummary.setIsCertified(rs.getBoolean("certified"));
-
-					networkSummary.setEdges((Integer) rs.getObject("edgecount"));
-					networkSummary.setVisibility(rs.getString("visibility"));
-					networkSummary.setOwnerId((UUID) rs.getObject("owneruuid"));
-					networkSummary.setOwner(rs.getString("owner"));
-					networkSummary.setPermission(rs.getString("permission_type"));
-
-					networkSummary.setAttributes(attr);
-                    result.add(networkSummary);
-				}
-			}
-		}
-		return result;
-	}
-	
 	public List<FileItemSummary> listNetworksSharedBySpecificUser(UUID userId, UUID ownerId, boolean compact) throws SQLException {
-	    // Status columns match listSharedNetworks and the folder DAO's listings, so the three
+	    // Status columns match the folder DAO's listings (listSharedItems included), so the three
 		// branches of GET /users/{id}/home return the same fields regardless of who is asking.
 		String baseCols = "n.\"UUID\", n.name, n.modification_time, n.updated_by, "
 		        + "n.readonly, n.error, n.warnings, n.iscomplete, n.is_validated, n.ndexdoi, n.certified" +

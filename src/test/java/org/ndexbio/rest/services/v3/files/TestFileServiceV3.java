@@ -1,6 +1,11 @@
 package org.ndexbio.rest.services.v3.files;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.swagger.v3.jaxrs2.Reader;
+import io.swagger.v3.oas.models.OpenAPI;
+import io.swagger.v3.oas.models.Operation;
+import io.swagger.v3.oas.models.media.Schema;
+import io.swagger.v3.oas.models.parameters.Parameter;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.ws.rs.core.Response.Status;
 
@@ -1348,6 +1353,257 @@ public class TestFileServiceV3 {
 	    ObjectMapper mapper = new ObjectMapper();
 	    NDExError er = mapper.readValue(response.getOutput(), NDExError.class);
 	    assertEquals("You must be logged in.", er.getMessage());
+	}
+
+	// ── GET /v3/files/sharing/list: paging (issue #167) ─────────────────────────────────────────
+	//
+	// The endpoint declared a `limit` parameter and never applied it. It now pages with start/size,
+	// and `limit` stays what it always was in practice: ignored.
+
+	/** Signs a user in and returns a FolderDAO that expects exactly one shared listing with this window. */
+	private FolderDAO expectSharedListing(int start, int size, List<FileItemSummary> items) throws Exception {
+		UUID userId = UUID.randomUUID();
+		User user = new User();
+		user.setExternalId(userId);
+		expect(mockHttpServletRequest.getAttribute("User")).andReturn(user).anyTimes();
+		replay(mockHttpServletRequest);
+
+		FolderDAO folderDAO = createMock(FolderDAO.class);
+		expect(folderDAO.listSharedItems(userId, start, size)).andReturn(items);
+		folderDAO.close();
+		expectLastCall();
+		replay(folderDAO);
+
+		// Only getFolderDAO is expected: the listing used to open a NetworkDAO as well, and a second
+		// DAO here would mean the two types are being listed separately again.
+		DAOFactory daoFactory = createMock(DAOFactory.class);
+		expect(daoFactory.getFolderDAO()).andReturn(folderDAO);
+		replay(daoFactory);
+		Configuration.getInstance().setDAOFactory(daoFactory);
+		return folderDAO;
+	}
+
+	private static List<FileItemSummary> twoSharedItems() {
+		List<FileItemSummary> items = new ArrayList<>();
+		items.add(new FileItemSummary(UUID.randomUUID(), FileType.NETWORK, "Shared network"));
+		items.add(new FileItemSummary(UUID.randomUUID(), FileType.FOLDER, "Shared folder"));
+		return items;
+	}
+
+	/**
+	 * Omitting the parameters must stay unbounded. Every existing client calls this endpoint without
+	 * start or size, so a default page size here would silently truncate all of them.
+	 */
+	@Test
+	public void testListSharedObjectsWithoutPagingParametersIsUnbounded() throws Exception {
+		FolderDAO folderDAO = expectSharedListing(0, -1, twoSharedItems());
+
+		dispatcher.invoke(MockHttpRequest.get("/v3/files/sharing/list"), response);
+
+		assertEquals(Status.OK.getStatusCode(), response.getStatus());
+		FileItemSummary[] body = new ObjectMapper().readValue(response.getOutput(), FileItemSummary[].class);
+		assertEquals(2, body.length);
+		// The DAO's order is the response's order: the endpoint must not regroup by type.
+		assertEquals(FileType.NETWORK, body[0].getType());
+		assertEquals(FileType.FOLDER, body[1].getType());
+		verify(folderDAO);
+	}
+
+	/** The page window has to reach the DAO, which is where it is applied. */
+	@Test
+	public void testListSharedObjectsForwardsThePageWindowToTheDao() throws Exception {
+		FolderDAO folderDAO = expectSharedListing(10, 5, twoSharedItems());
+
+		dispatcher.invoke(MockHttpRequest.get("/v3/files/sharing/list?start=10&size=5"), response);
+
+		assertEquals(Status.OK.getStatusCode(), response.getStatus());
+		verify(folderDAO);
+	}
+
+	/**
+	 * `limit` was declared and never applied, and at least one client library sends it when its
+	 * caller passes one, so such a call returns everything today. Honouring it now would cut that
+	 * call to `limit` rows with no offset to reach the rest. It must stay ignored: the DAO is asked
+	 * for the unbounded list.
+	 */
+	@Test
+	public void testListSharedObjectsStillIgnoresLimit() throws Exception {
+		FolderDAO folderDAO = expectSharedListing(0, -1, twoSharedItems());
+
+		dispatcher.invoke(MockHttpRequest.get("/v3/files/sharing/list?limit=1"), response);
+
+		assertEquals(Status.OK.getStatusCode(), response.getStatus());
+		FileItemSummary[] body = new ObjectMapper().readValue(response.getOutput(), FileItemSummary[].class);
+		assertEquals("limit must not truncate the listing", 2, body.length);
+		verify(folderDAO);
+	}
+
+	/**
+	 * "Ignored" means it changes nothing, not that the caller gets everything: with a size as well,
+	 * the size alone decides the page. limit=10 must neither widen a page of two nor replace it.
+	 */
+	@Test
+	public void testListSharedObjectsIgnoresLimitWhenSizeIsGivenToo() throws Exception {
+		FolderDAO folderDAO = expectSharedListing(0, 2, twoSharedItems());
+
+		dispatcher.invoke(MockHttpRequest.get("/v3/files/sharing/list?limit=10&size=2"), response);
+
+		assertEquals(Status.OK.getStatusCode(), response.getStatus());
+		verify(folderDAO);
+	}
+
+	/** A negative offset is rejected rather than clamped, so a caller computing it finds out. */
+	@Test
+	public void testListSharedObjectsRejectsANegativeStart() throws Exception {
+		User user = new User();
+		user.setExternalId(UUID.randomUUID());
+		expect(mockHttpServletRequest.getAttribute("User")).andReturn(user).anyTimes();
+		replay(mockHttpServletRequest);
+
+		// No DAO may be opened for a request that is refused: a factory with no expectations fails
+		// the test if the endpoint reaches for one.
+		DAOFactory daoFactory = createMock(DAOFactory.class);
+		replay(daoFactory);
+		Configuration.getInstance().setDAOFactory(daoFactory);
+
+		dispatcher.invoke(MockHttpRequest.get("/v3/files/sharing/list?start=-1"), response);
+
+		assertEquals(Status.BAD_REQUEST.getStatusCode(), response.getStatus());
+		verify(daoFactory);
+	}
+
+	/**
+	 * A start or size that is not a whole number is the caller's mistake and must be answered as one.
+	 * Bound as int, such a value failed inside JAX-RS before this method ran, and the application's
+	 * catch-all mapper reported that as a 500. The catch-all is registered here as the application has
+	 * it: without it the mock dispatcher answers 404 for the old failure, which hides the bug.
+	 */
+	@Test
+	public void testListSharedObjectsRejectsValuesThatAreNotWholeNumbers() throws Exception {
+		User user = new User();
+		user.setExternalId(UUID.randomUUID());
+		expect(mockHttpServletRequest.getAttribute("User")).andReturn(user).anyTimes();
+		replay(mockHttpServletRequest);
+
+		// No DAO may be opened for a request that is refused.
+		DAOFactory daoFactory = createMock(DAOFactory.class);
+		replay(daoFactory);
+		Configuration.getInstance().setDAOFactory(daoFactory);
+		dispatcher.getProviderFactory().registerProvider(DefaultExceptionMapper.class);
+
+		String[] refused = {
+				"start=abc", "size=abc",                       // text
+				"start=1.5", "size=1e3", "start=%205",         // numbers Integer.parseInt does not take
+				"start=2147483648", "size=2147483648",         // one past Integer.MAX_VALUE
+				"size=-2147483649"                             // one past Integer.MIN_VALUE
+		};
+		for (String query : refused) {
+			MockHttpResponse refusal = new MockHttpResponse();
+			dispatcher.invoke(MockHttpRequest.get("/v3/files/sharing/list?" + query), refusal);
+			assertEquals(query + ": " + refusal.getContentAsString(),
+					Status.BAD_REQUEST.getStatusCode(), refusal.getStatus());
+			NDExError error = new ObjectMapper().readValue(refusal.getOutput(), NDExError.class);
+			String name = query.substring(0, query.indexOf('='));
+			assertTrue(query + ": the message must name the parameter. Got: " + error.getMessage(),
+					error.getMessage().startsWith("'" + name + "' must be a whole number"));
+		}
+		verify(daoFactory);
+	}
+
+	/**
+	 * Converting the values here instead of in JAX-RS must not change which values are accepted, or
+	 * what they mean. Each of these was accepted before, with the meaning asserted.
+	 */
+	@Test
+	public void testListSharedObjectsStillAcceptsEveryFormItAcceptedBefore() throws Exception {
+		UUID userId = UUID.randomUUID();
+		User user = new User();
+		user.setExternalId(userId);
+		expect(mockHttpServletRequest.getAttribute("User")).andReturn(user).anyTimes();
+		replay(mockHttpServletRequest);
+
+		// query, then the window the DAO must be asked for
+		Object[][] accepted = {
+				{ "start=%2B5", 5, -1 },         // an explicit plus sign
+				{ "start=007", 7, -1 },          // leading zeros
+				{ "start=-0", 0, -1 },
+				{ "size=", 0, -1 },              // an empty size is the parameter left out
+				{ "size=0", 0, 0 },
+				{ "size=-1", 0, -1 },
+				{ "start=2147483647&size=2147483647", Integer.MAX_VALUE, Integer.MAX_VALUE },
+				{ "size=-2147483648", 0, Integer.MIN_VALUE }
+		};
+		for (Object[] expected : accepted) {
+			FolderDAO folderDAO = createMock(FolderDAO.class);
+			expect(folderDAO.listSharedItems(userId, (Integer) expected[1], (Integer) expected[2]))
+					.andReturn(new ArrayList<>());
+			folderDAO.close();
+			expectLastCall();
+			replay(folderDAO);
+			DAOFactory daoFactory = createMock(DAOFactory.class);
+			expect(daoFactory.getFolderDAO()).andReturn(folderDAO);
+			replay(daoFactory);
+			Configuration.getInstance().setDAOFactory(daoFactory);
+
+			MockHttpResponse answer = new MockHttpResponse();
+			dispatcher.invoke(MockHttpRequest.get("/v3/files/sharing/list?" + expected[0]), answer);
+			assertEquals(expected[0] + ": " + answer.getContentAsString(),
+					Status.OK.getStatusCode(), answer.getStatus());
+			verify(folderDAO);
+		}
+	}
+
+	/**
+	 * An empty start used to fail the conversion to int; an empty size never did, because it was
+	 * boxed. Both now mean the parameter was left out, so the two behave alike.
+	 */
+	@Test
+	public void testListSharedObjectsTreatsAnEmptyStartAsLeftOut() throws Exception {
+		FolderDAO folderDAO = expectSharedListing(0, -1, twoSharedItems());
+
+		dispatcher.invoke(MockHttpRequest.get("/v3/files/sharing/list?start="), response);
+
+		assertEquals(Status.OK.getStatusCode(), response.getStatus());
+		verify(folderDAO);
+	}
+
+	/**
+	 * What the OpenAPI document says, read the way the server builds it. The document listed `limit`,
+	 * which the server ignored, and is where a client author looks first. Adding any @ApiResponse
+	 * drops the response the generator would have written, so the 200 has to carry the array schema
+	 * itself, which is checked here too.
+	 */
+	@Test
+	public void testListSharedObjectsDocumentsStartAndSizeAndNoLimit() {
+		Operation operation = new Reader(new OpenAPI()).read(FileServiceV3.class)
+				.getPaths().get("/v3/files/sharing/list").getGet();
+
+		List<String> names = new ArrayList<>();
+		for (Parameter parameter : operation.getParameters()) {
+			names.add(parameter.getName());
+		}
+		assertEquals(List.of("start", "size"), names);
+
+		// Bound as strings (see PagingParameters) but published as integers, which is what a
+		// generated client relies on.
+		Schema<?> start = operation.getParameters().get(0).getSchema();
+		Schema<?> size = operation.getParameters().get(1).getSchema();
+		assertEquals("integer", start.getType());
+		assertEquals("int32", start.getFormat());
+		assertEquals(0, java.math.BigDecimal.ZERO.compareTo(start.getMinimum()));
+		assertEquals("integer", size.getType());
+		assertEquals("int32", size.getFormat());
+		// The description tells the caller to pass -1 for every item, and the server accepts it. A
+		// minimum of 1 here made a client that validates against the document refuse that request.
+		assertEquals("size=-1 is accepted and documented, so the schema must not exclude it",
+				null, size.getMinimum());
+
+		assertTrue(operation.getResponses().containsKey("400"));
+		assertTrue(operation.getResponses().containsKey("401"));
+		Schema<?> ok = operation.getResponses().get("200").getContent()
+				.get(MediaType.APPLICATION_JSON).getSchema();
+		assertEquals("the 200 must be documented as an array", "array", ok.getType());
+		assertEquals("#/components/schemas/FileItemSummary", ok.getItems().get$ref());
 	}
 
 	private static class TestFileServiceV3NoIndex extends FileServiceV3 {

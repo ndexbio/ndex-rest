@@ -570,6 +570,225 @@ public class TestPostgresFolderDAO {
         verify(conn, resolver);
     }
 
+    // ── "shared with me": one ordered statement over folders and networks (issue #167) ──────────
+    //
+    // GET /v3/files/sharing/list used to run one query per type and append the results, which gave
+    // the list no overall order and nothing to page over. These tests mock JDBC, so they pin the
+    // statement's shape and its binds; that Postgres accepts the UNION and returns the right rows is
+    // covered by the Docker integration suite.
+
+    /** Expects the four user-id binds every shared listing makes: user and owner, once per arm. */
+    private static void expectSharedListingUserBinds(PreparedStatement pst) throws SQLException {
+        for (int i = 1; i <= 4; i++) {
+            pst.setObject(i, USER);
+            expectLastCall();
+        }
+    }
+
+    /** A strict statement, so an unexpected bind fails the test, whose result set yields nothing. */
+    private static PreparedStatement strictStatementWithNoRows() throws SQLException {
+        PreparedStatement pst = createMock(PreparedStatement.class);
+        ResultSet rs = createNiceMock(ResultSet.class);
+        expect(rs.next()).andReturn(false).anyTimes();
+        replay(rs);
+        expect(pst.executeQuery()).andReturn(rs);
+        pst.close();
+        expectLastCall();
+        return pst;
+    }
+
+    @Test
+    public void testSharedListingIsOneOrderedStatementOverFoldersAndNetworks() throws Exception {
+        Connection conn = createMock(Connection.class);
+        PreparedStatement pst = strictStatementWithNoRows();
+        expectSharedListingUserBinds(pst);
+        replay(pst);
+
+        Capture<String> sql = newCapture(CaptureType.ALL);
+        expect(conn.prepareStatement(capture(sql))).andReturn(pst);
+        replay(conn);
+
+        assertTrue(new PostgresFolderDAO(conn).listSharedItems(USER, 0, -1).isEmpty());
+
+        assertEquals("both types must come from one statement", 1, sql.getValues().size());
+        String query = sql.getValue();
+        assertTrue("folders and networks must compete for one order",
+                query.contains("FROM folder_permission fp") && query.contains(" UNION ALL ")
+                        && query.contains("FROM user_network_membership nm"));
+        // The folder listing's order. Without the id, LIMIT/OFFSET over rows sharing a
+        // modification_time can repeat or skip rows between consecutive pages.
+        assertTrue("the order must be total and match the folder listing",
+                query.endsWith("ORDER BY k.mtime DESC NULLS LAST, k.id, k.item_type"));
+        assertFalse("an unbounded call must not carry a window",
+                query.contains("LIMIT") || query.contains("OFFSET"));
+        // The row set must stay what the two listings this replaced returned.
+        assertTrue("only items someone else owns, and not deleted ones",
+                query.contains("fp.user_id=? AND f.owneruuid<>? AND f.is_deleted=false")
+                        && query.contains("nm.user_id=? AND n.owneruuid<>? AND n.is_deleted=false"));
+        // isCertified is read with a plain getBoolean, so a column dropped from the select list would
+        // degrade silently to "not certified" for every shared network rather than failing.
+        assertTrue("shared-with-me listing must select certified", query.contains("n.certified"));
+        assertTrue("shared-with-me listing must select ndexdoi — isCertified is meaningless without it",
+                query.contains("n.ndexdoi"));
+        verify(conn, pst);
+    }
+
+    @Test
+    public void testSharedListingAppliesTheWindowInTheDatabase() throws Exception {
+        Connection conn = createMock(Connection.class);
+        PreparedStatement pst = strictStatementWithNoRows();
+        expectSharedListingUserBinds(pst);
+        // LIMIT before OFFSET: swapping these two binds would turn page 3 of 20 into 40 rows from 20.
+        pst.setInt(5, 20);
+        expectLastCall();
+        pst.setInt(6, 40);
+        expectLastCall();
+        replay(pst);
+
+        Capture<String> sql = newCapture();
+        expect(conn.prepareStatement(capture(sql))).andReturn(pst);
+        replay(conn);
+
+        new PostgresFolderDAO(conn).listSharedItems(USER, 40, 20);
+
+        assertTrue("the window must be applied after the ordering, in the database",
+                sql.getValue().endsWith("ORDER BY k.mtime DESC NULLS LAST, k.id, k.item_type LIMIT ? OFFSET ?"));
+        verify(conn, pst);
+    }
+
+    /** size <= 0 means "every row", but a start given with it still skips rows, as in the folder listing. */
+    @Test
+    public void testUnboundedSharedListingStillHonoursStart() throws Exception {
+        Connection conn = createMock(Connection.class);
+        PreparedStatement pst = strictStatementWithNoRows();
+        expectSharedListingUserBinds(pst);
+        pst.setInt(5, 7);
+        expectLastCall();
+        replay(pst);
+
+        Capture<String> sql = newCapture();
+        expect(conn.prepareStatement(capture(sql))).andReturn(pst);
+        replay(conn);
+
+        new PostgresFolderDAO(conn).listSharedItems(USER, 7, 0);
+
+        assertTrue(sql.getValue().endsWith("k.item_type OFFSET ?"));
+        assertFalse("no cap may be applied when size is non-positive", sql.getValue().contains("LIMIT"));
+        verify(conn, pst);
+    }
+
+    /** A negative start is clamped rather than sent to Postgres, which rejects a negative OFFSET. */
+    @Test
+    public void testSharedListingClampsANegativeStart() throws Exception {
+        Connection conn = createMock(Connection.class);
+        PreparedStatement pst = strictStatementWithNoRows();
+        expectSharedListingUserBinds(pst);
+        pst.setInt(5, 10);
+        expectLastCall();
+        pst.setInt(6, 0);
+        expectLastCall();
+        replay(pst);
+
+        expect(conn.prepareStatement(anyString())).andReturn(pst);
+        replay(conn);
+
+        new PostgresFolderDAO(conn).listSharedItems(USER, -3, 10);
+
+        verify(conn, pst);
+    }
+
+    /**
+     * The folder arm pads the network-only columns with NULLs, and getBoolean turns a NULL into
+     * false. Read for every row, they would report each shared folder as not read-only, not complete
+     * and not certified — fields a folder has never carried in this listing.
+     */
+    @Test
+    public void testSharedListingReadsNetworkOnlyFieldsForNetworkRowsOnly() throws Exception {
+        UUID owner = UUID.randomUUID();
+        Timestamp folderTime = Timestamp.valueOf("2026-02-02 10:00:00");
+        Timestamp networkTime = Timestamp.valueOf("2026-01-01 10:00:00");
+
+        ResultSet rs = createMock(ResultSet.class);
+        expect(rs.next()).andReturn(true);
+        expect(rs.getString("item_type")).andReturn("FOLDER");
+        expect(rs.getObject("id")).andReturn(FOLDER);
+        expect(rs.getString("name")).andReturn("Shared folder");
+        expect(rs.getTimestamp("mtime")).andReturn(folderTime);
+        expect(rs.getString("updated_by")).andReturn("alice");
+        expect(rs.getObject("owner_id")).andReturn(owner);
+        expect(rs.getString("owner_name")).andReturn("alice");
+        expect(rs.getString("permission")).andReturn("READ");
+        expect(rs.getString("description")).andReturn("a folder");
+
+        expect(rs.next()).andReturn(true);
+        expect(rs.getString("item_type")).andReturn("NETWORK");
+        expect(rs.getObject("id")).andReturn(NETWORK);
+        expect(rs.getString("name")).andReturn("Shared network");
+        expect(rs.getTimestamp("mtime")).andReturn(networkTime);
+        expect(rs.getString("updated_by")).andReturn("alice");
+        expect(rs.getObject("owner_id")).andReturn(owner);
+        expect(rs.getString("owner_name")).andReturn("alice");
+        expect(rs.getString("permission")).andReturn("WRITE");
+        expect(rs.getString("description")).andReturn("a network");
+        expect(rs.getBoolean("readonly")).andReturn(true);
+        expect(rs.getString("error")).andReturn(null);
+        expect(rs.getArray("warnings")).andReturn(null);
+        expect(rs.getBoolean("iscomplete")).andReturn(true);
+        expect(rs.getBoolean("is_validated")).andReturn(true);
+        expect(rs.getString("ndexdoi")).andReturn("10.18119/N9XXXX");
+        expect(rs.getBoolean("certified")).andReturn(true);
+        expect(rs.getObject("edgecount")).andReturn(Integer.valueOf(12));
+        expect(rs.getString("visibility")).andReturn("PRIVATE");
+
+        expect(rs.next()).andReturn(false);
+        rs.close();
+        expectLastCall();
+        // Strict: reading a network-only column on the folder row fails here as an unexpected call.
+        replay(rs);
+
+        PreparedStatement pst = createNiceMock(PreparedStatement.class);
+        expect(pst.executeQuery()).andReturn(rs);
+        replay(pst);
+        Connection conn = createMock(Connection.class);
+        expect(conn.prepareStatement(anyString())).andReturn(pst);
+        replay(conn);
+
+        List<FileItemSummary> items = new PostgresFolderDAO(conn).listSharedItems(USER, 0, -1);
+
+        assertEquals("rows keep the order the statement returned them in", 2, items.size());
+
+        FileItemSummary folder = items.get(0);
+        assertEquals(FOLDER, folder.getUuid());
+        assertEquals(FileType.FOLDER, folder.getType());
+        assertEquals("Shared folder", folder.getName());
+        assertEquals(folderTime, folder.getModificationTime());
+        assertEquals("alice", folder.getUpdatedBy());
+        assertEquals(owner, folder.getOwnerId());
+        assertEquals("alice", folder.getOwner());
+        assertEquals("READ", folder.getPermission());
+        assertEquals("a folder", folder.getAttributes().get("description"));
+        assertEquals("a folder carries no network status", null, folder.getIsReadOnly());
+        assertEquals(null, folder.getIsCompleted());
+        assertEquals(null, folder.getIsValid());
+        assertEquals(null, folder.getIsCertified());
+        assertEquals(null, folder.getEdges());
+        assertEquals(null, folder.getVisibility());
+
+        FileItemSummary network = items.get(1);
+        assertEquals(NETWORK, network.getUuid());
+        assertEquals(FileType.NETWORK, network.getType());
+        assertEquals("WRITE", network.getPermission());
+        assertEquals("a network", network.getAttributes().get("description"));
+        assertEquals(Boolean.TRUE, network.getIsReadOnly());
+        assertEquals(Boolean.TRUE, network.getIsCompleted());
+        assertEquals(Boolean.TRUE, network.getIsValid());
+        assertEquals(Boolean.TRUE, network.getIsCertified());
+        assertEquals("10.18119/N9XXXX", network.getDoi());
+        assertEquals(Integer.valueOf(12), network.getEdges());
+        assertEquals("PRIVATE", network.getVisibility());
+        verify(rs);
+    }
+
     /**
      * `type` names the type of thing the caller wants to see, and a shortcut TO a network is a way of
      * seeing a network. The detail path has always worked that way; the key query has to agree, or a

@@ -30,6 +30,7 @@ import org.ndexbio.model.object.TrashRestoreRequest;
 import org.ndexbio.rest.Configuration;
 import org.ndexbio.rest.filters.BasicAuthenticationFilter;
 import org.ndexbio.rest.services.NdexService;
+import org.ndexbio.rest.services.v3.PagingParameters;
 import org.ndexbio.rest.services.v3.files.handlers.AbstractFileTypeHandler;
 import org.ndexbio.rest.services.v3.files.handlers.FileTypeHandlerFactory;
 import org.ndexbio.task.NdexServerQueue;
@@ -42,14 +43,19 @@ import org.slf4j.LoggerFactory;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.media.ArraySchema;
+import io.swagger.v3.oas.annotations.media.Content;
+import io.swagger.v3.oas.annotations.media.Schema;
+import io.swagger.v3.oas.annotations.responses.ApiResponse;
+import io.swagger.v3.oas.annotations.responses.ApiResponses;
 import jakarta.servlet.http.HttpServletRequest;
 // NDEx's own BadRequestException, not the JAX-RS one: DefaultExceptionMapper is registered as
 // ExceptionMapper<Throwable>, so it intercepts a JAX-RS WebApplicationException and reports it as
 // a 500 "Uncaught exception" instead of the 400 the caller should see.
 import org.ndexbio.model.exceptions.BadRequestException;
+import jakarta.ws.rs.BeanParam;
 import jakarta.ws.rs.Consumes;
 import jakarta.ws.rs.DELETE;
-import jakarta.ws.rs.DefaultValue;
 import jakarta.ws.rs.GET;
 import jakarta.ws.rs.POST;
 import jakarta.ws.rs.Path;
@@ -683,25 +689,49 @@ public class FileServiceV3 extends NdexService {
     @Operation(
     		summary = "List shared objects",
             description = """
-                          Returns a list of folders and networks that have been shared with the authenticated user.
-                          
+                          Returns the folders and networks that other users have shared directly with the
+                          authenticated user ("shared with me"). An item the user can reach only because a folder
+                          above it was shared is not listed, and neither is a shortcut.
+
+                          Parameters:
+                          - start: Optional. Zero-based index of the first item to return (default: 0). A negative
+                            value is rejected with 400.
+                          - size: Optional. Maximum number of items to return. **This endpoint defaults to
+                            returning every item**, so a call without parameters returns what it always has.
+                            Pass -1 (or any non-positive value) to ask for all items explicitly.
+                          - A start or size that is not a whole number is rejected with 400.
+
+                          There is no limit parameter. Earlier versions of this document listed one, but it was
+                          never applied. limit is ignored. Use start and size to page.
+
+                          Pagination:
+                          - Items are ordered by last modification time descending, nulls last, tie-broken by UUID
+                            and then by type. Folders and networks are interleaved in that one order, not grouped
+                            by type.
+                          - Consecutive pages are consecutive windows on that order, so they reproduce the
+                            unparameterised listing as long as nothing shared with the user changes between the
+                            requests.
+                          - A start beyond the last item returns 200 with an empty array, not an error.
+                          - The response carries no total.
+
                           Database Tables:
                           - folder_permission: Queries permissions for folders
                           - user_network_membership: Queries permissions for networks
                           - folder: Joins to get folder information
                           - network: Joins to get network information
                           - ndex_user: Joins to get owner information
-                          
-                          Edge Cases:
-                          - No shared items: Returns empty array
-                          
-                          Response:
-                          - 200 OK: Array of shared items with metadata
-                          - 401 Unauthorized: Not authenticated
                           """
     )
+	@ApiResponses(value = {
+	        @ApiResponse(responseCode = "200", description = "Items listed. The array is empty when nothing "
+	                + "is shared with the user, or when 'start' is past the last item.",
+	                content = @Content(array = @ArraySchema(schema = @Schema(implementation = FileItemSummary.class)))),
+	        @ApiResponse(responseCode = "400", description = "Invalid pagination parameter: start < 0, "
+	                + "or a start or size that is not a whole number"),
+	        @ApiResponse(responseCode = "401", description = "Not authenticated")
+	})
 	public List<FileItemSummary> listSharedObjects(
-	    @QueryParam("limit") @DefaultValue("100") int limit
+	    @BeanParam PagingParameters paging
 	) throws Exception {
 
 	    UUID currentUserId = getLoggedInUserId();
@@ -709,17 +739,22 @@ public class FileServiceV3 extends NdexService {
 	        throw new UnauthorizedOperationException("You must be logged in.");
 	    }
 
-	    List<FileItemSummary> fileInfo;
+	    paging.validate();
+	    // Unbounded unless the caller asks for a page: every existing client calls this endpoint without
+	    // start or size, and PagingParameters' own 100 default would silently truncate them.
+	    //
+	    // There is deliberately no `limit` parameter. This method declared one (default 100) and never
+	    // applied it, and at least one client library sends it when its caller passes one, so such a
+	    // call returns everything today. Honouring it now would cut that call to `limit` rows with no
+	    // offset to reach the rest (issue #167). An unknown query parameter is ignored, which is
+	    // exactly what happened to `limit` before.
+	    int size = paging.getSize(PagingParameters.UNBOUNDED_SIZE);
+
+	    // One DAO and one statement for both types. Folders and networks used to be listed by two
+	    // queries and appended, which gave the result no overall order and nothing to page over.
 	    try (FolderDAO dao = Configuration.getInstance().getDAOFactory().getFolderDAO()) {
-	    	fileInfo = dao.listSharedFolders(currentUserId);
+	        return dao.listSharedItems(currentUserId, paging.getStart(), size);
 	    }
-
-		try (NetworkDAO networkDao = Configuration.getInstance().getDAOFactory().getNetworkDAO()) {
-			fileInfo.addAll(networkDao.listSharedNetworks(currentUserId));
-		}
-
-
-	    return fileInfo;
 	}
 
 

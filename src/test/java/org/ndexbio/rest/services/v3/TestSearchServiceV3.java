@@ -262,14 +262,14 @@ public class TestSearchServiceV3 {
     // ---------- PagingParameters (reusable @BeanParam model) ----------
 
     @Test
-    public void pagingParametersDefaults() {
+    public void pagingParametersDefaults() throws Exception {
         PagingParameters p = new PagingParameters();
         Assert.assertEquals(0, p.getStart());
         Assert.assertEquals(100, p.getSize());
     }
 
     @Test
-    public void pagingParametersRoundTrip() {
+    public void pagingParametersRoundTrip() throws Exception {
         PagingParameters p = new PagingParameters(50, 25);
         Assert.assertEquals(50, p.getStart());
         Assert.assertEquals(25, p.getSize());
@@ -279,24 +279,85 @@ public class TestSearchServiceV3 {
         Assert.assertEquals(10, p.getSize());
     }
 
+    /**
+     * What the OpenAPI document says about start and size, read the way the server builds it.
+     *
+     * <p>Both are bound as strings so that a malformed value can be answered with a 400 (see
+     * PagingParameters), and swagger-core types a bean parameter from its Java property. This pins
+     * that they are still published as integers, which is what a generated client relies on.</p>
+     *
+     * <p>size has no minimum. It used to declare 1, with a test here asserting it so that 0 would not
+     * be advertised as an ordinary page size. But -1 is the documented way to ask for every row, and
+     * a client that validates its request against the document refused that request before sending
+     * it. The description is what says a non-positive value is special; the schema now only says
+     * what the server accepts. An upper bound is a separate decision (issue #266).</p>
+     */
     @Test
-    public void pagingParametersSizeSchemaDocumentsMinimumOne() throws Exception {
-        java.lang.reflect.Field sizeField = PagingParameters.class.getDeclaredField("size");
-        io.swagger.v3.oas.annotations.Parameter sizeParam =
-                sizeField.getAnnotation(io.swagger.v3.oas.annotations.Parameter.class);
-        Assert.assertNotNull("size must carry an @Parameter doc", sizeParam);
-        // size=0 has special server-side meaning, so the schema must not advertise minimum 0.
-        Assert.assertEquals("1", sizeParam.schema().minimum());
-        Assert.assertTrue("size description should mention the default (100)",
-                sizeParam.description().contains("100")
-                        || sizeParam.description().toLowerCase().contains("default"));
+    public void pagingParametersAreDocumentedAsIntegersAndSizeHasNoMinimum() {
+        io.swagger.v3.oas.models.Operation searchFiles =
+                new io.swagger.v3.jaxrs2.Reader(new io.swagger.v3.oas.models.OpenAPI())
+                        .read(SearchServiceV3.class).getPaths().get("/v3/search/files").getPost();
 
-        // start's minimum stays 0 (a zero offset is valid).
-        java.lang.reflect.Field startField = PagingParameters.class.getDeclaredField("start");
-        io.swagger.v3.oas.annotations.Parameter startParam =
-                startField.getAnnotation(io.swagger.v3.oas.annotations.Parameter.class);
-        Assert.assertNotNull("start must carry an @Parameter doc", startParam);
-        Assert.assertEquals("0", startParam.schema().minimum());
+        io.swagger.v3.oas.models.parameters.Parameter start = null;
+        io.swagger.v3.oas.models.parameters.Parameter size = null;
+        for (io.swagger.v3.oas.models.parameters.Parameter parameter : searchFiles.getParameters()) {
+            if ("start".equals(parameter.getName())) start = parameter;
+            if ("size".equals(parameter.getName())) size = parameter;
+        }
+        Assert.assertNotNull("start must be documented", start);
+        Assert.assertNotNull("size must be documented", size);
+
+        Assert.assertEquals("query", start.getIn());
+        Assert.assertEquals("integer", start.getSchema().getType());
+        Assert.assertEquals("int32", start.getSchema().getFormat());
+        // A zero offset is valid, and a negative one is refused wherever validate() is called.
+        Assert.assertEquals(0, java.math.BigDecimal.ZERO.compareTo(start.getSchema().getMinimum()));
+        Assert.assertEquals("0", String.valueOf(start.getSchema().getDefault()));
+
+        Assert.assertEquals("query", size.getIn());
+        Assert.assertEquals("integer", size.getSchema().getType());
+        Assert.assertEquals("int32", size.getSchema().getFormat());
+        Assert.assertNull("size=-1 is accepted and documented, so the schema must not exclude it",
+                size.getSchema().getMinimum());
+        Assert.assertTrue("size description should mention the default (100)",
+                size.getDescription().contains("100"));
+        Assert.assertTrue("size description should say what a non-positive value means",
+                size.getDescription().contains("non-positive"));
+    }
+
+    /**
+     * A start that is not a number used to fail inside JAX-RS, before the method ran, and the
+     * application's catch-all mapper turned that into a 500. Dispatched here with that mapper
+     * registered, as the application has it: without it the mock dispatcher answers 404 for the old
+     * failure and the difference from production disappears.
+     */
+    @Test
+    public void searchFilesAnswers400ForAStartThatIsNotANumber() throws Exception {
+        HttpServletRequest httpRequest = createNiceMock(HttpServletRequest.class);
+        // No search may be run for a request that is refused.
+        SearchProvider provider = createMock(SearchProvider.class);
+        SearchProviderFactory providerFactory = createNiceMock(SearchProviderFactory.class);
+        expect(providerFactory.getSearchProvider()).andReturn(provider).anyTimes();
+        SolrObjectFactory solrFactory = createMock(SolrObjectFactory.class);
+        replay(httpRequest, provider, providerFactory, solrFactory);
+
+        Dispatcher dispatcher = MockDispatcherFactory.createDispatcher();
+        dispatcher.getRegistry().addSingletonResource(
+                new SearchServiceV3(httpRequest, solrFactory, providerFactory));
+        dispatcher.getProviderFactory().registerProvider(
+                org.ndexbio.rest.exceptions.mappers.BadRequestExceptionMapper.class);
+        dispatcher.getProviderFactory().registerProvider(NdexExceptionMapper.class);
+        dispatcher.getProviderFactory().registerProvider(DefaultExceptionMapper.class);
+
+        for (String query : new String[] { "start=abc", "size=abc", "size=2147483648" }) {
+            MockHttpRequest request = MockHttpRequest.post("/v3/search/files?" + query)
+                    .content("{\"searchString\":\"brca1\"}".getBytes())
+                    .contentType(MediaType.APPLICATION_JSON);
+            MockHttpResponse response = new MockHttpResponse();
+            dispatcher.invoke(request, response);
+            Assert.assertEquals(query + ": " + response.getContentAsString(), 400, response.getStatus());
+        }
+        verify(provider);
     }
 
     // ---------- helpers ----------
