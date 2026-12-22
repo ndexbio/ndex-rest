@@ -1,5 +1,7 @@
 package org.ndexbio.rest.services.v3;
 
+import com.fasterxml.jackson.annotation.JsonPropertyOrder;
+
 import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.enums.ParameterIn;
 import io.swagger.v3.oas.annotations.media.Schema;
@@ -44,7 +46,15 @@ import org.ndexbio.model.exceptions.BadRequestException;
  * therefore named so that they are not bean properties: JAX-RS still injects them, and the document
  * generator does not see them. The {@code start} and {@code size} properties it does see are the
  * {@code int} setters below, which carry the {@code @Parameter} text and no JAX-RS annotation.
+ *
+ * <p><b>{@code @JsonPropertyOrder} fixes the order the two are documented in.</b> swagger-core lists
+ * a bean's parameters in the order Jackson finds its properties. Now that the properties come from
+ * methods, that is the order of {@link Class#getDeclaredMethods()}, which Java leaves unspecified and
+ * which differs between JVM builds: the same code published {@code start, size} on one JDK 17 and
+ * {@code size, start} on another. This class is never serialized as JSON; the annotation is there
+ * only because it is what that lookup obeys. Removing it makes the document depend on the JVM again.
  */
+@JsonPropertyOrder({"start", "size"})
 public class PagingParameters {
 
 	/** Page size applied by {@link #getSize()} when the request omits {@code size}. */

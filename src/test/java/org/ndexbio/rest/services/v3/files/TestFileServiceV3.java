@@ -1582,6 +1582,9 @@ public class TestFileServiceV3 {
 		for (Parameter parameter : operation.getParameters()) {
 			names.add(parameter.getName());
 		}
+		// The order is checked on purpose. Without @JsonPropertyOrder on PagingParameters it follows
+		// Class.getDeclaredMethods(), which differs between JVM builds: this assertion passed on one
+		// JDK 17 and failed on another with [size, start].
 		assertEquals(List.of("start", "size"), names);
 
 		// Bound as strings (see PagingParameters) but published as integers, which is what a
