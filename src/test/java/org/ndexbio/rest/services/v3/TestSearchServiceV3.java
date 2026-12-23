@@ -335,10 +335,19 @@ public class TestSearchServiceV3 {
      * its own and say how to tell that more remains. Only the document is checked: what search does
      * with a non-positive size is a decision for issue #266.
      *
-     * <p>How to tell is checked as well, because the first wording got it wrong: it said to ask for
-     * more whenever numFound exceeded the number of files on the page. That holds on the first page
-     * only. With 150 matches, start=100 returns the last 50, and 150 is still more than 50. The rule
-     * has to count the offset, and has to name the empty page as an end.</p>
+     * <p>How to read every match is checked as well, because two earlier wordings got it wrong.</p>
+     * <ul>
+     * <li>The first said to ask for more whenever numFound exceeded the number of files on the page.
+     * That holds on the first page only: with 150 matches, start=100 returns the last 50, and 150 is
+     * still more than 50.</li>
+     * <li>The second counted the offset, but advanced by the number of files returned and stopped on
+     * an empty page. start and numFound count Solr hits, while the files are only the hits
+     * PostgreSQL can still return, so a page can be short or empty before the end (pinned by
+     * TestNFSSearchProvider.testSearchFiles_PageCanBeEmptyWhileHitsRemain). That rule could stop
+     * early, and asked for some hits twice.</li>
+     * </ul>
+     * <p>The rule that holds counts in size: a positive size, start advanced by it, and the end when
+     * the next start reaches numFound.</p>
      */
     @Test
     public void searchFilesDocumentsThatANonPositiveSizeIsLimited() {
@@ -364,10 +373,19 @@ public class TestSearchServiceV3 {
                 + description, description.contains("numFound"));
         // The description is a text block, so its line breaks are part of the string.
         String flowed = description.replaceAll("\\s+", " ");
-        Assert.assertTrue("the test for more results must count the offset: " + flowed,
-                flowed.contains("start plus the number of files returned is less than `numFound`"));
-        Assert.assertTrue("an empty page must be named as an end: " + flowed,
+        Assert.assertTrue("the rule must ask for a positive size: " + flowed,
+                flowed.contains("request a positive size"));
+        Assert.assertTrue("the rule must advance by size: " + flowed,
+                flowed.contains("advance start by that size after each page"));
+        Assert.assertTrue("the rule must end on numFound: " + flowed,
+                flowed.contains("stop when the next start reaches or exceeds `numFound`"));
+        Assert.assertTrue("the description must say a page can be short or empty before the end: " + flowed,
+                flowed.contains("fewer files than size, or none at all, without being the last page"));
+        // The two rules that were wrong must not come back.
+        Assert.assertFalse("an empty page is not the end: " + flowed,
                 flowed.contains("A page with no files also ends the listing"));
+        Assert.assertFalse("advancing by the files returned repeats hits: " + flowed,
+                flowed.contains("add the number of files returned to start"));
     }
 
     /**

@@ -260,9 +260,11 @@ from the trash, and the shortcut an ownership transfer leaves behind.
   `DefaultMaxSearchResultRows` rows, a server setting that is 100,000 unless configured otherwise.
   The description of `size`, which the three endpoints share, said "requests every matching row"
   there too, so a caller could take a cut-off result for the complete one. The search description
-  now states the limit and says how to read the rest: more matches remain while `start` plus the
-  number of files returned is less than `numFound`, the total hit count in the response, and a
-  page with no files ends the listing. The shared description now ends "unless the endpoint's
+  now states the limit and says how to read the rest: request a positive `size`, advance `start`
+  by that `size` after each page, and stop when the next `start` reaches or exceeds `numFound`,
+  the total hit count in the response. It also says that a page can hold fewer files than `size`,
+  or none, without being the last: a hit whose file has been deleted is counted until the search
+  index is updated, but is not returned. The shared description now ends "unless the endpoint's
   description states a limit for it".
   - What search does is unchanged. Whether it should refuse a non-positive `size` is part of #266.
   Found in review of [#167](https://github.com/ndexbio/ndex-rest/issues/167).

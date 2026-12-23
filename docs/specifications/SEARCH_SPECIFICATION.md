@@ -88,13 +88,22 @@ flagged with the node attribute `querynode`. See
           ([#266](https://github.com/ndexbio/ndex-rest/issues/266)). Until it is decided the
           behaviour is documented as it is, not changed: a caller may already depend on it.
 
-	NOTE: Reading every match. `numFound` in the response is the total hit count of the whole search,
-          not the count on the page, so comparing it with the page alone is only right for the first
-          page. More matches remain while `start` plus the number of files returned is less than
-          `numFound`. With 150 matches, `start=100` returns the last 50: 100 + 50 is not less than
-          150, so that page is the end, although 150 is more than 50. To read every match, add the
-          number of files returned to `start` and ask again. Stop when that sum reaches `numFound`.
-          A page with no files also ends the listing, whatever `numFound` says.
+	NOTE: Reading every match. Request a positive `size`, advance `start` by that `size` after each
+          page, and stop when the next `start` reaches or exceeds `numFound`. With 150 matches and
+          `size=100`: after the first page the next `start` is 100, which is less than 150, so ask
+          again; after the second it is 200, so stop.
+
+          `start` and `numFound` count hits in the search index, and `numFound` is the total of the
+          whole search, not the count on the page. `files` holds only the hits of the page that
+          PostgreSQL can still return. The index is updated by queued tasks, so a file deleted from
+          the database stays a hit until its task has run, and such a hit is counted but left out of
+          `files`. With `size=2`, if the first two hits are deleted networks waiting for that, the
+          first page is empty although the third hit is a live file.
+
+          That is why the rule counts in `size` and not in files:
+          - A short or empty page is not the end.
+          - Advancing by the number of files returned asks for some hits twice.
+          - With a non-positive `size` the caller cannot tell how many hits a page covered.
 
 	Response:
 
