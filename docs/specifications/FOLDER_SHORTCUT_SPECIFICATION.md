@@ -102,6 +102,7 @@ count them.
 ### Sharing:
 
 * Only the owner can share their folders.   
+* Only the owner of a Network can transfer it, and only to another user. A transfer to the Network's current owner is refused; see `POST /v3/files/sharing/transfer` below.
 * The owner’s channel for exposing Networks and Folders is the owner’s Home Folder. The Home folder permissions cannot be changed.  
 * Default folder permission propagation rules (endpoints need parameters to alter)  
   * Permission lists for a folder propagate downward. Networks and Folders inherit permissions from the parent.   
@@ -659,13 +660,13 @@ In the API, we will add a new **files** endpoint in NDEx to handle folders and s
    
   Response: return code 204
 
-* transfer an object `POST /v3/sharing/transfer`
+* transfer Networks to another user `POST /v3/files/sharing/transfer`
   
   Body:
   ```
        {  
-         “files” : <uuid>,  <network|folder>  
-          “new_owner”: <new_owner>  	  
+         “networks” : [<uuid>, …],
+         “newOwner”: <user_uuid>
         }
   ``` 
           
@@ -673,6 +674,23 @@ In the API, we will add a new **files** endpoint in NDEx to handle folders and s
 
   The old owner is left a shortcut to each transferred network. Where that shortcut is created is
   described in [Putting an item into a folder](#putting-an-item-into-a-folder).
+
+  Only the owner of a Network can transfer it, and only to another user. A request whose `newOwner`
+  is the caller answers `400` and changes nothing
+  ([#281](https://github.com/ndexbio/ndex-rest/issues/281)).
+
+  * Because only the owner can transfer a Network, naming the caller always asks for a transfer to
+    the Network's current owner, which has nothing to do. `newOwner` is one value for the whole
+    request, so it is checked once, before any Network is read, and a request that lists at least
+    one Network answers `400` whichever Networks they are. A request that lists none is refused
+    first, and still answers `500`.
+  * The request is refused, not answered `204` as one with nothing to do. Naming yourself is a
+    mistake the client should be told about. A silent `204` would also have to check that the caller
+    owns each Network first, or it would report success for Networks the caller does not own. And it
+    would not make the request safe to repeat: repeating a transfer that worked answers `401`,
+    because the caller is no longer the owner.
+  * Before 3.1.0 such a request answered `204`, moved the Network to the caller's Home folder and
+    left the caller a Shortcut to it in the Folder it had been in.
     
 * Get my object count `GET /v3/files/count`
     

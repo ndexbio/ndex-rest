@@ -1340,6 +1340,41 @@ public class TestFileServiceV3 {
 		invokeTransferOfNetworkIn(null);
 	}
 
+	// ── A transfer to the caller (issue #281) ───────────────────────────────────────────────────
+	//
+	// Only the owner can transfer a network, so a request that names the caller as newOwner asks for
+	// a transfer to the network's own owner. It used to answer 204 and still run the rest of the
+	// transfer: the network went to the top level and a shortcut to it was left where it had been.
+
+	@Test
+	public void testTransfer_toTheCaller_isRefusedBeforeAnyDaoIsOpened() throws Exception {
+		UUID userID = UUID.randomUUID();
+		User caller = new User();
+		caller.setExternalId(userID);
+		expect(mockHttpServletRequest.getAttribute("User")).andReturn(caller).anyTimes();
+		replay(mockHttpServletRequest);
+
+		// Hands out no DAO at all. The refusal must come before the first network is read, so that
+		// it does not depend on which networks the request lists; asking for a DAO fails the test.
+		DAOFactory daoFactory = createMock(DAOFactory.class);
+		replay(daoFactory);
+		Configuration.getInstance().setDAOFactory(daoFactory);
+
+		TransferOwnershipRequest request = new TransferOwnershipRequest();
+		request.setNetworks(List.of(UUID.randomUUID(), UUID.randomUUID()));
+		request.setNewOwner(userID);
+
+		ObjectMapper mapper = new ObjectMapper();
+		dispatcher.invoke(MockHttpRequest.post("/v3/files/sharing/transfer")
+				.content(mapper.writeValueAsBytes(request))
+				.contentType(MediaType.APPLICATION_JSON), response);
+
+		assertEquals(new String(response.getOutput()), Status.BAD_REQUEST.getStatusCode(), response.getStatus());
+		NDExError er = mapper.readValue(response.getOutput(), NDExError.class);
+		assertEquals("You cannot transfer a network to yourself: newOwner must be another user.", er.getMessage());
+		verify(daoFactory);
+	}
+
 	@Test
 	public void testListSharedObjectsUnauthorized() throws Exception {
 	    expect(mockHttpServletRequest.getAttribute("User")).andReturn(null);
