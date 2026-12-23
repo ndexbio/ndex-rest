@@ -370,10 +370,23 @@ In the API, we will add a new **files** endpoint in NDEx to handle folders and s
     `POST /v3/batch/files/setvisibility`.
   * The request class, `MoveFilesRequest`, is in ndex-rest and not in ndex-object-model with the
     other request bodies, so that the route did not have to wait for a release of the model.
-  * The MCP `manage_folder` tool cannot move a Folder to the Home folder.
+  * The MCP `manage_folder` tool cannot move a Folder to the Home folder
+    ([#277](https://github.com/ndexbio/ndex-rest/issues/277)).
   * `POST /v3/batch/networks/move` still reads an empty `targetFolder` as the Home folder. Its
     body is `MoveNetworksRequest` in ndex-object-model, and the route is in use, so it was left as
     it is. The two routes differ here until that one is changed.
+  * Two requests that move Folders at the same time can each pass the check that a Folder does
+    not go into its own subtree, and leave the Folders in a cycle. The row of the destination is
+    locked, and the Folders above it are not. `PUT /v3/files/folders/<UUID>` has the same gap.
+    This route did not close it, and leaves more time between the check and the commit, because
+    the rest of the request is written in between
+    ([#275](https://github.com/ndexbio/ndex-rest/issues/275)).
+  * A moved Folder or Shortcut is re-indexed with the visibility it had when it was moved. If
+    another request changes the visibility and queues its own re-index first, the index keeps the
+    old value, and a Folder made private stays in public search until it is indexed again. The
+    task that writes the index does this for every route that queues it. This route leaves the
+    most time, because it queues after the whole request has committed
+    ([#276](https://github.com/ndexbio/ndex-rest/issues/276)).
     
 * Set visibility on file `POST /v3/batch/files/setvisibility`
 

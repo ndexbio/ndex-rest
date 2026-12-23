@@ -56,8 +56,9 @@ moved. [#234](https://github.com/ndexbio/ndex-rest/issues/234)
   into a folder, and `POST /v3/batch/networks/move` still moves networks. `null` was not given its
   old meaning back on the `PUT` routes, because a client that sends `"parent": null` with a rename
   would then move the item again.
-  - The MCP `manage_folder` tool still cannot move a folder to the top level. Its description of
-  `parent` said that leaving it out did so on an update; it now says the folder stays where it is.
+  - The MCP `manage_folder` tool still cannot move a folder to the top level
+  ([#277](https://github.com/ndexbio/ndex-rest/issues/277)). Its description of `parent` said that
+  leaving it out did so on an update; it now says the folder stays where it is.
 
 ### Changed
 
