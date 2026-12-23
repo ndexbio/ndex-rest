@@ -471,11 +471,11 @@ public class FolderServiceV3 extends NdexService {
 					* "shortcut" returns shortcuts only, whatever they point at
 					- accesskey: Optional. Access key for anonymous access
 					- start: Optional. Zero-based index of the first item to return (default: 0). A negative
-					value is rejected with 400. A non-numeric value is a parameter-conversion failure and
-					surfaces as 404, not 400.
+					value is rejected with 400.
 					- size: Optional. Maximum number of items to return. **This endpoint defaults to
 					returning every item**, so an unparameterised call behaves exactly as it always has.
 					Pass -1 (or any non-positive value) to request all items explicitly.
+					- A start or size that is not a whole number is rejected with 400.
 
 					Pagination:
 					- Items are ordered by last modification time descending, nulls last, tie-broken by UUID.
@@ -502,7 +502,8 @@ public class FolderServiceV3 extends NdexService {
 	        @ApiResponse(responseCode = "200", description = "Items listed. The array is empty when the "
 	                + "folder has no visible children, or when 'start' is past the last item.",
 	                content = @Content(array = @ArraySchema(schema = @Schema(implementation = FileItemSummary.class)))),
-	        @ApiResponse(responseCode = "400", description = "Invalid pagination parameter (start < 0)"),
+	        @ApiResponse(responseCode = "400", description = "Invalid pagination parameter: start < 0, "
+	                + "or a start or size that is not a whole number"),
 	        @ApiResponse(responseCode = "401", description = "Unauthorized"),
 	        @ApiResponse(responseCode = "404", description = "Folder not found")
 	})

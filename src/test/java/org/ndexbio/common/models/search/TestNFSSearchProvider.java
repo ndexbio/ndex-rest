@@ -2,14 +2,19 @@ package org.ndexbio.common.models.search;
 
 import org.apache.solr.client.solrj.SolrQuery;
 import org.apache.solr.client.solrj.response.QueryResponse;
+import org.apache.solr.common.SolrDocument;
 import org.apache.solr.common.SolrDocumentList;
 import org.easymock.Capture;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
 import org.junit.Test;
+import org.ndexbio.common.models.dao.DAOFactory;
+import org.ndexbio.common.models.dao.NetworkDAO;
+import org.ndexbio.common.solr.NFSIndexManager;
 import org.ndexbio.common.solr.SolrClientWrapper;
 import org.ndexbio.common.solr.SolrUnavailableException;
 import org.ndexbio.model.object.FileItemSummary;
+import org.ndexbio.model.object.FileType;
 import org.ndexbio.model.object.FileSearchResult;
 import org.ndexbio.model.object.NdexFolder;
 import org.ndexbio.model.object.SimpleFileQuery;
@@ -20,12 +25,15 @@ import org.ndexbio.rest.Configuration;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.sql.Timestamp;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
 
 import static org.easymock.EasyMock.*;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertTrue;
 
 /**
  * Unit tests for NFSSearchProvider's Solr query configuration and result mapping.
@@ -154,6 +162,68 @@ public class TestNFSSearchProvider {
 
         verify(mockWrapper);
         assertEquals(50L, result.getStart());
+    }
+
+    /**
+     * start and numFound count Solr hits, while the files in the response are only the hits that
+     * PostgreSQL can still return: getNetworkSummariesByIds leaves out a deleted network, and the
+     * index learns of a deletion from a queued task, so for a while it still holds the hit.
+     *
+     * <p>Here Solr reports three hits and returns the first two (size=2), both networks the DAO no
+     * longer returns. The page comes back empty although a third hit remains. So neither an empty
+     * page nor the number of files returned says where a listing stands, which is why the documented
+     * way to read every match advances start by size and compares it with numFound (see the
+     * description of POST /v3/search/files).</p>
+     */
+    @Test
+    public void testSearchFiles_PageCanBeEmptyWhileHitsRemain() throws Exception {
+        List<UUID> deleted = List.of(UUID.randomUUID(), UUID.randomUUID());
+        SolrDocumentList results = new SolrDocumentList();
+        results.setNumFound(3);
+        for (UUID id : deleted) {
+            SolrDocument hit = new SolrDocument();
+            hit.setField(NFSIndexManager.UUID, id.toString());
+            hit.setField(NFSIndexManager.ENTITY_TYPE, FileType.NETWORK.toString());
+            results.add(hit);
+        }
+
+        QueryResponse mockResponse = createMock(QueryResponse.class);
+        expect(mockResponse.getResults()).andReturn(results);
+        replay(mockResponse);
+
+        SolrClientWrapper mockWrapper = createMock(SolrClientWrapper.class);
+        expect(mockWrapper.query(anyString(), anyObject(SolrQuery.class))).andReturn(mockResponse);
+        replay(mockWrapper);
+
+        // What PostgresNetworkDAO answers for the ids of deleted networks: no rows.
+        NetworkDAO networkDAO = createMock(NetworkDAO.class);
+        expect(networkDAO.getNetworkSummariesByIds(deleted)).andReturn(new ArrayList<>());
+        networkDAO.close();
+        expectLastCall();
+        DAOFactory daoFactory = createMock(DAOFactory.class);
+        expect(daoFactory.getNetworkDAO()).andReturn(networkDAO);
+        // The class-wide Configuration mock has no DAO factory, so this test brings its own.
+        Configuration withDaoFactory = createMock(Configuration.class);
+        expect(withDaoFactory.getSolrURL()).andReturn("http://localhost:8983/solr").anyTimes();
+        expect(withDaoFactory.getDAOFactory()).andReturn(daoFactory).anyTimes();
+        replay(networkDAO, daoFactory, withDaoFactory);
+
+        Configuration classWide = Configuration.getInstance();
+        Configuration.setInstance(withDaoFactory);
+        try {
+            NFSSearchProvider provider = new NFSSearchProvider(mockWrapper, 100);
+            SimpleFileQuery query = new SimpleFileQuery();
+            query.setSearchString("cancer");
+
+            FileSearchResult result = provider.searchFiles(query, VisibilityType.PUBLIC, null, 0, 2);
+
+            assertTrue("both hits of the page are gone from the database", result.getFiles().isEmpty());
+            assertEquals("numFound still counts them and the hit after them", 3L, result.getNumFound());
+            assertEquals(0L, result.getStart());
+            verify(mockWrapper, networkDAO, daoFactory);
+        } finally {
+            Configuration.setInstance(classWide);
+        }
     }
 
     // ── Issue #162: FOLDER search results must carry visibility ──────────────

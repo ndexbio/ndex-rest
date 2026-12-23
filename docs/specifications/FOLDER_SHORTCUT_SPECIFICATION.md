@@ -92,7 +92,8 @@ explicitly.
 * Items are ordered by last modification time descending, nulls last, tie-broken by UUID. That order is
 total and stable, so concatenating consecutive pages reproduces one unbounded listing — without the
 tiebreaker, rows sharing a modification time could repeat or vanish between pages.
-* A `start` past the last item is an empty array with `200`, not an error. A negative `start` is `400`.
+* A `start` past the last item is an empty array with `200`, not an error. A negative `start` is `400`,
+and so is a `start` or `size` that is not a whole number.
 * The response is a bare array and carries no total. `GET /v3/files/folders/{folderid}/count` gives the
 counts under the same visibility rules. The two are not directly comparable under a `type` filter,
 since `/list?type=network` also returns network-targeted shortcuts while `FileCount.network` does not
@@ -591,9 +592,39 @@ In the API, we will add a new **files** endpoint in NDEx to handle folders and s
   }
   ```
 
-* List all shared objects  `POST /v3/sharing/list?limit=100`
+* List all shared objects  `GET /v3/files/sharing/list`
 
   Where shared objects are folders and networks that the current user has READ or WRITE permission on, they should not be owned by current user
+
+  The route takes `start` (zero-based row offset, default `0`) and `size` (page size). They work as
+  they do on [the folder listing](#listing-a-folders-contents):
+
+  * **The default is unbounded.** Omitting `size` returns every shared item, so a call written before
+    paging existed gets the same items it always did. Pass `-1`, or any non-positive value, to ask for
+    all items explicitly.
+  * Items are ordered by last modification time descending, nulls last, tie-broken by UUID and then
+    type. Folders and networks are interleaved in that one order. Through 3.0.9 every folder came
+    first and every network after, each group in no defined order.
+  * A `start` past the last item is an empty array with `200`. A negative `start` is `400`, and so
+    is a `start` or `size` that is not a whole number.
+  * The response is a bare array and carries no total.
+
+  Design decisions:
+
+  * **There is no `limit` parameter.** Earlier versions of this document gave the route as
+    `POST /v3/sharing/list?limit=100`. The server declared `limit` (default 100) and never applied
+    it, so a request that sent it received every item. It is still ignored rather than honoured: a
+    client that already sends it would have its response cut to `limit` items, with no offset to
+    reach the rest. A caller that wants a page asks for one with `start` and `size`.
+  * **The same order as the folder listing.** These two listings can be read the same way. The
+    alternative, keeping folders ahead of networks, would have preserved the old grouping at the
+    cost of a second ordering rule. The order is not a property of every v3 listing: the trash
+    (`GET /v3/files/trash`) and another user's home (`GET /v3/users/{userid}/home`) still append
+    their results type by type ([#264](https://github.com/ndexbio/ndex-rest/issues/264),
+    [#265](https://github.com/ndexbio/ndex-rest/issues/265)).
+  * **Both types are read by one ordered statement.** Listing folders and networks separately and
+    appending the results leaves no overall order, so there is nothing to cut a page from. One
+    statement also means a page is cut from a single consistent view of what is shared.
     
   Response:
 

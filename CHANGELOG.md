@@ -87,6 +87,26 @@ so does everything that went to the trash with a folder. See Fixed.
 item was moved to the trash. A client that shows `modificationTime` as the deletion date must read
 `trashedAt` instead. `trashedAt` is also what trash retention counts from.
   - The `ndex-object-model` dependency advances 3.0.6 → 3.0.7, which is what carries the new field.
+- **`GET /v3/files/sharing/list` ("shared with me") can be paged with `start` and `size`, and returns
+its items in one defined order.** `start` is a zero-based row offset and `size` the page size, as on
+`GET /v3/files/folders/{folderid}/list`. [#167](https://github.com/ndexbio/ndex-rest/issues/167)
+  - **The default is unbounded.** A call without `size` still returns every item shared with the
+  caller, so an existing caller gets the same items as before. Pass `-1`, or any non-positive value,
+  to ask for all items explicitly.
+  - **Behavior change: the order.** Items are now ordered by last modification time descending (nulls
+  last, tie-broken by UUID and then type), which is the order of the folder listing. They used to
+  come back as every folder followed by every network, each group in an order the database never
+  pinned. Folders and networks are now interleaved. The items returned are unchanged.
+  - **`limit` is still ignored, and is no longer documented.** The endpoint declared a `limit`
+  parameter (default 100) that was never applied. It is not applied now either: at least one client
+  library sends it when asked to and receives every item, and honouring it would cut those responses
+  to `limit` items with no offset to reach the rest. Use `start` and `size`. A `limit` that is not a
+  number used to fail the request and is now ignored like any other value.
+  - A `start` beyond the last item returns `200` with an empty array. A negative `start` is rejected
+  with `400`, and so is a `start` or `size` that is not a whole number. See Fixed.
+  - The response is still a bare array with no total.
+  - Both types are now read by one statement instead of one per type, so a page is cut from a single
+  consistent view of what is shared.
 - **Operators:** `schema_update_3.0.5_to_3.1.0.sql` adds a `trashed_at` column to `core.folder`,
 `core.network` and `core.shortcut`, with indexes and check constraints, and fills `trashed_at` for
 what is already in the trash. No existing column is changed.
@@ -218,6 +238,36 @@ from the trash, and the shortcut an ownership transfer leaves behind.
   for multipart"). The document now lists the body as `application/json` and describes it: a JSON
   object with the ID token in a required `idToken` field. Only the documentation changed; the
   server reads the same requests as before. [#170](https://github.com/ndexbio/ndex-rest/issues/170)
+- **A `start` or `size` that is not a whole number is answered with `400`, not `500`.** This is every
+  endpoint that pages with these two parameters: `GET /v3/files/folders/{folderid}/list`,
+  `POST /v3/search/files`, and `GET /v3/files/sharing/list`, which gains them in this release. It
+  covers text (`start=abc`), a fraction (`start=1.5`) and a number that does not fit in 32 bits
+  (`size=2147483648`). The server converted these values before the endpoint ran, and reported the
+  failed conversion as a server error. Found in review of
+  [#167](https://github.com/ndexbio/ndex-rest/issues/167).
+  - The values accepted are unchanged, with one exception: an empty `start` (`?start=`) also failed
+  with `500`, and now counts as the parameter left out, which is what an empty `size` always meant.
+  - The Swagger description of the folder listing said such a value was answered with `404`. That
+  was true of the unit tests, not of a deployed server; the text now says `400`.
+- **The OpenAPI document no longer declares `minimum: 1` for `size`** on the same three endpoints.
+  The descriptions of the two listings tell a caller to pass `-1`, or any non-positive value, for
+  every item, and the server accepts it, but a client that validates its request against the
+  document refused that request before sending it. Only the document changed. Whether `size`
+  should have an upper bound is a separate question
+  ([#266](https://github.com/ndexbio/ndex-rest/issues/266)).
+  - **File search is the exception, and its description now says so.** On `POST /v3/search/files`
+  a non-positive `size` does not return every match: the search index is asked for at most
+  `DefaultMaxSearchResultRows` rows, a server setting that is 100,000 unless configured otherwise.
+  The description of `size`, which the three endpoints share, said "requests every matching row"
+  there too, so a caller could take a cut-off result for the complete one. The search description
+  now states the limit and says how to read the rest: request a positive `size`, advance `start`
+  by that `size` after each page, and stop when the next `start` reaches or exceeds `numFound`,
+  the total hit count in the response. It also says that a page can hold fewer files than `size`,
+  or none, without being the last: a hit whose file has been deleted is counted until the search
+  index is updated, but is not returned. The shared description now ends "unless the endpoint's
+  description states a limit for it".
+  - What search does is unchanged. Whether it should refuse a non-positive `size` is part of #266.
+  Found in review of [#167](https://github.com/ndexbio/ndex-rest/issues/167).
 
 ## [3.0.9] - 2026-10-30
 

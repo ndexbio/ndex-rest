@@ -194,7 +194,17 @@ public interface FolderDAO extends AutoCloseable {
 	
 	void transferFolder(UUID folderId, UUID newOwnerId) throws SQLException, NdexException;
 	
-	List<FileItemSummary> listSharedFolders(UUID userId) throws SQLException;
+	/**
+	 * The folders and networks shared directly with {@code userId} by someone else — "shared with me" —
+	 * newest first, tie-broken by id and then type, which is the order of the folder listings.
+	 *
+	 * <p>Both types come from one ordered statement, so a page is a window on one list. Listing them
+	 * separately and appending the results leaves nothing to page over.</p>
+	 *
+	 * @param start zero-based row offset; a negative value is clamped to 0
+	 * @param size maximum rows to return; a non-positive value returns every matching row
+	 */
+	List<FileItemSummary> listSharedItems(UUID userId, int start, int size) throws SQLException;
 	
 	List<FileItemSummary> listFoldersSharedBySpecificUser(UUID userId, UUID ownerId, boolean compact) throws SQLException;
 	

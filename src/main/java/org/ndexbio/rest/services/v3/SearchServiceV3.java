@@ -587,6 +587,22 @@ public class SearchServiceV3 extends NdexService  {
 
 			Visibility, start and size are query parameters, documented below.
 
+			Paging:
+			- size defaults to 100 when the request omits it.
+			- **A non-positive size (for example -1) does not return every match on this endpoint.**
+			  It returns at most the number of rows the server is configured with (the
+			  `DefaultMaxSearchResultRows` setting, 100,000 unless the server sets another value).
+			- start and `numFound` count hits in the search index. `numFound` is the total of the
+			  whole search, not the number on the page.
+			- `files` holds only the hits of the page whose file can still be read. A hit whose file
+			  is gone, for example a network deleted since the index was last updated, is counted
+			  but left out. So a page can hold fewer files than size, or none at all, without being
+			  the last page.
+			- To read every match, request a positive size, advance start by that size after each
+			  page, and stop when the next start reaches or exceeds `numFound`. Do not advance by
+			  the number of files returned, and do not take a short or empty page for the end. With
+			  a non-positive size the caller cannot tell how many hits a page covered.
+
 			An optional `permission` in the request body narrows results to the files the caller
 			holds at least that level on. Omit it, or send READ, for everything they can read; send
 			WRITE or ADMIN for what they can change. An anonymous caller holds no permission on
@@ -633,6 +649,9 @@ public class SearchServiceV3 extends NdexService  {
     		query.setAccountName(	query.getAccountName().toLowerCase());
 
 		SearchProvider search = searchProviderFactory.getSearchProvider();
+		// A non-positive size is passed on as it is, and Solr is then asked for
+		// DefaultMaxSearchResultRows rows rather than for every match. The description above says so.
+		// Whether to refuse such a size instead is undecided (issue #266), so it is left alone here.
 		return search.searchFiles(query, visibilityType, user, paging.getStart(), paging.getSize());
 	}
 }

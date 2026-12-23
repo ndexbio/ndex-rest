@@ -1394,41 +1394,132 @@ public class PostgresFolderDAO extends NdexDBDAO implements FolderDAO {
 	    return DatatypeConverter.printHexBinary(randomBytes).toLowerCase();
 	}
     
+    /**
+     * Everything shared directly with one user, as one row set in one order. Each arm keeps the
+     * predicate and the projection the two listings it replaces had, so the rows are unchanged; the
+     * folder arm pads the network-only columns with typed NULLs.
+     *
+     * <p>The casts are load-bearing. An untyped NULL is {@code unknown}, and type resolution across
+     * UNION arms errors when it cannot unify; {@code folder_permission.permission} is a varchar while
+     * {@code user_network_membership.permission_type} is an enum, and those do not unify either.</p>
+     *
+     * <p>The order is the folder listing's ({@link #listItemKeyPage}): newest first, then id, then
+     * type. The id makes it total even when modification_time ties, without which LIMIT/OFFSET over a
+     * tied block can repeat or skip rows between pages.</p>
+     */
+    private static final String SHARED_ITEMS_SQL =
+            "SELECT k.* FROM ( "
+            + "SELECT f.\"UUID\" AS id, 'FOLDER'::text AS item_type, f.modification_time AS mtime,"
+            + " f.name::text AS name, f.updated_by::text AS updated_by, f.description::text AS description,"
+            + " f.owneruuid AS owner_id, u.user_name::text AS owner_name, fp.permission::text AS permission,"
+            + " NULL::integer AS edgecount, NULL::text AS visibility, NULL::boolean AS readonly,"
+            + " NULL::text AS error, NULL::text[] AS warnings, NULL::boolean AS iscomplete,"
+            + " NULL::boolean AS is_validated, NULL::text AS ndexdoi, NULL::boolean AS certified"
+            + " FROM folder_permission fp"
+            + " JOIN folder f ON f.\"UUID\" = fp.folder_id"
+            + " JOIN ndex_user u ON f.owneruuid = u.\"UUID\""
+            + " WHERE fp.user_id=? AND f.owneruuid<>? AND f.is_deleted=false"
+            + " UNION ALL "
+            + "SELECT n.\"UUID\", 'NETWORK'::text, n.modification_time,"
+            + " n.name::text, n.updated_by::text, n.description::text,"
+            + " n.owneruuid, n.owner::text, nm.permission_type::text,"
+            + " n.edgecount, n.visibility::text, n.readonly,"
+            + " n.error::text, n.warnings, n.iscomplete,"
+            + " n.is_validated, n.ndexdoi::text, n.certified"
+            + " FROM user_network_membership nm"
+            + " JOIN network n ON n.\"UUID\" = nm.network_id"
+            + " WHERE nm.user_id=? AND n.owneruuid<>? AND n.is_deleted=false"
+            + " ) k ORDER BY k.mtime DESC NULLS LAST, k.id, k.item_type";
+
+    /**
+     * The folders and networks shared directly with {@code userId} by someone else, newest first.
+     *
+     * <p>One statement, for the paged and the unbounded call alike, so the order is written once and
+     * a page is cut from the same snapshot its rows are read from. The folder listing needs a second
+     * statement because its rows carry recursive is_shared subqueries that must stay out of the sort;
+     * these rows carry nothing of the kind.</p>
+     *
+     * @param start zero-based row offset into the total order; a negative value is clamped to 0
+     * @param size maximum rows to return; a non-positive value returns every matching row
+     */
     @Override
-    public List<FileItemSummary> listSharedFolders(UUID userId) throws SQLException {
-        String sql = "SELECT f.\"UUID\" AS folder_id, f.name, f.modification_time, f.updated_by, f.description, " +
-                    "       f.owneruuid AS owner_id, u.user_name AS owner_name, fp.permission AS permission " +
-                    "FROM folder_permission fp " +
-                    "JOIN folder f ON f.\"UUID\" = fp.folder_id " +
-                    "JOIN ndex_user u ON f.owneruuid = u.\"UUID\" " +
-                    "WHERE fp.user_id=? " +
-                    "  AND f.owneruuid<>? " +
-                    "  AND f.is_deleted=false";
-        
+    public List<FileItemSummary> listSharedItems(UUID userId, int start, int size) throws SQLException {
+        if (start < 0) {
+            start = 0;
+        }
+
+        String sql = SHARED_ITEMS_SQL;
+        if (size > 0) {
+            sql += " LIMIT ? OFFSET ?";
+        } else if (start > 0) {
+            sql += " OFFSET ?";
+        }
+
         List<FileItemSummary> result = new ArrayList<>();
         try (PreparedStatement pst = db.prepareStatement(sql)) {
-            pst.setObject(1, userId);
-            pst.setObject(2, userId);
+            int i = 1;
+            // user_id and owneruuid of the folder arm, then of the network arm.
+            pst.setObject(i++, userId);
+            pst.setObject(i++, userId);
+            pst.setObject(i++, userId);
+            pst.setObject(i++, userId);
+            if (size > 0) {
+                pst.setInt(i++, size);
+                pst.setInt(i++, start);
+            } else if (start > 0) {
+                pst.setInt(i++, start);
+            }
             try (ResultSet rs = pst.executeQuery()) {
                 while (rs.next()) {
-                    FileItemSummary folderInfo = new FileItemSummary();
-					Map<String, Object> attr = new HashMap<>();
-					attr.put("description", rs.getString("description"));
-
-                    folderInfo.setUuid((UUID) rs.getObject("folder_id"));
-                    folderInfo.setType(FileType.FOLDER);
-					folderInfo.setName(rs.getString("name"));
-					folderInfo.setModificationTime(rs.getTimestamp("modification_time"));
-					folderInfo.setUpdatedBy(rs.getString("updated_by"));
-                    folderInfo.setOwnerId((UUID) rs.getObject("owner_id"));
-                    folderInfo.setOwner(rs.getString("owner_name"));
-                    folderInfo.setPermission(rs.getString("permission"));
-					folderInfo.setAttributes(attr);
-                    result.add(folderInfo);
+                    result.add(sharedItemFrom(rs));
                 }
             }
         }
         return result;
+    }
+
+    /**
+     * One row of {@link #SHARED_ITEMS_SQL}. The network-only fields are read for a network row only:
+     * on a folder row they are NULL, and {@code getBoolean} turns a NULL into false, which would
+     * report every shared folder as not read-only, not complete and not certified instead of leaving
+     * those fields out.
+     */
+    private static FileItemSummary sharedItemFrom(ResultSet rs) throws SQLException {
+        FileType type = FileType.valueOf(rs.getString("item_type"));
+
+        FileItemSummary item = new FileItemSummary();
+        item.setUuid((UUID) rs.getObject("id"));
+        item.setType(type);
+        item.setName(rs.getString("name"));
+        item.setModificationTime(rs.getTimestamp("mtime"));
+        item.setUpdatedBy(rs.getString("updated_by"));
+        item.setOwnerId((UUID) rs.getObject("owner_id"));
+        item.setOwner(rs.getString("owner_name"));
+        item.setPermission(rs.getString("permission"));
+
+        Map<String, Object> attr = new HashMap<>();
+        attr.put("description", rs.getString("description"));
+        item.setAttributes(attr);
+
+        if (type == FileType.NETWORK) {
+            item.setIsReadOnly(rs.getBoolean("readonly"));
+            item.setErrorMessage(rs.getString("error"));
+            Array warningsArray = rs.getArray("warnings");
+            if (warningsArray != null) {
+                try {
+                    item.setWarnings(Arrays.asList((String[]) warningsArray.getArray()));
+                } finally {
+                    warningsArray.free();
+                }
+            }
+            item.setIsCompleted(rs.getBoolean("iscomplete"));
+            item.setIsValid(rs.getBoolean("is_validated"));
+            item.setDoi(rs.getString("ndexdoi"));
+            item.setIsCertified(rs.getBoolean("certified"));
+            item.setEdges((Integer) rs.getObject("edgecount"));
+            item.setVisibility(rs.getString("visibility"));
+        }
+        return item;
     }
     
     public List<FileItemSummary> listFoldersSharedBySpecificUser(UUID userId, UUID ownerId, boolean compact) throws SQLException {

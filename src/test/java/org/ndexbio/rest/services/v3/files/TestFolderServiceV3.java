@@ -660,8 +660,8 @@ public class TestFolderServiceV3 {
 
     /**
      * A negative offset is rejected rather than clamped, so a caller computing it arithmetically finds
-     * out. Note this covers a numerically valid but out-of-range value; a non-numeric one is a
-     * parameter-conversion failure and surfaces as 404.
+     * out. This covers a numerically valid but out-of-range value; the next test covers one that is
+     * not a number at all.
      */
     @Test
     public void testListItemsInFolderRejectsANegativeStart() throws Exception {
@@ -674,6 +674,30 @@ public class TestFolderServiceV3 {
         dispatcher.invoke(request, response);
 
         assertEquals(Status.BAD_REQUEST.getStatusCode(), response.getStatus());
+    }
+
+    /**
+     * A start or size that is not a whole number is answered with 400 as well. Bound as int, it
+     * failed inside JAX-RS before the method ran. The mock dispatcher answers 404 for that failure,
+     * which is what this test class used to document, but the application registers a catch-all
+     * mapper that turned it into a 500. The catch-all is registered here so the test sees what a
+     * deployed server does.
+     */
+    @Test
+    public void testListItemsInFolderRejectsValuesThatAreNotWholeNumbers() throws Exception {
+        UUID folderId = UUID.randomUUID();
+        expect(mockHttpServletRequest.getAttribute("User")).andReturn(null).anyTimes();
+        replay(mockHttpServletRequest);
+        dispatcher.getProviderFactory().registerProvider(
+                org.ndexbio.rest.exceptions.mappers.DefaultExceptionMapper.class);
+
+        for (String query : new String[] { "start=abc", "size=abc", "size=2147483648" }) {
+            MockHttpResponse refusal = new MockHttpResponse();
+            dispatcher.invoke(
+                    MockHttpRequest.get("/v3/files/folders/" + folderId + "/list?" + query), refusal);
+            assertEquals(query + ": " + refusal.getContentAsString(),
+                    Status.BAD_REQUEST.getStatusCode(), refusal.getStatus());
+        }
     }
 
     // ── Write access to the parent folder (issue #235) ──────────────────────────────────────────

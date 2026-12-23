@@ -499,34 +499,17 @@ public class TestPostgresNetworkDAO {
         verify(resolver);
     }
 
-    // ── certified must stay in the shared-listing projections ─────────────────
+    // ── certified must stay in the shared-listing projection ──────────────────
     //
-    // Both shared listings read isCertified with a plain rs.getBoolean, so a column dropped from the
-    // select list degrades silently to "not certified" for every shared network rather than failing.
-    // Neither method has any other unit coverage, and listNetworksSharedBySpecificUser had its mapper
-    // rewritten from positional indices to column labels — which makes the select list load-bearing in
-    // a way it was not before. Neither touches the permission resolver, so a bare mock Connection and
-    // one captured statement is the whole setup.
-
-    @Test
-    public void testListSharedNetworksSqlSelectsCertified() throws Exception {
-        Connection conn = createMock(Connection.class);
-        Capture<String> sql = newCapture();
-        PreparedStatement pst = createNiceMock(PreparedStatement.class);
-        ResultSet rs = createNiceMock(ResultSet.class);
-        expect(rs.next()).andReturn(false).anyTimes();
-        expect(pst.executeQuery()).andReturn(rs).anyTimes();
-        replay(pst, rs);
-        expect(conn.prepareStatement(capture(sql))).andReturn(pst);
-        replay(conn);
-
-        new PostgresNetworkDAO(conn).listSharedNetworks(VIEWER);
-
-        assertTrue("shared-with-me listing must select certified",
-                sql.getValue().contains("certified"));
-        assertTrue("shared-with-me listing must select ndexdoi — isCertified is meaningless without it",
-                sql.getValue().contains("ndexdoi"));
-    }
+    // The listing reads isCertified with a plain rs.getBoolean, so a column dropped from the select
+    // list degrades silently to "not certified" for every shared network rather than failing. The
+    // method has no other unit coverage, and its mapper was rewritten from positional indices to
+    // column labels — which makes the select list load-bearing in a way it was not before. It does
+    // not touch the permission resolver, so a bare mock Connection and one captured statement is the
+    // whole setup.
+    //
+    // The "shared with me" listing had the same guard here. It is now one statement over folders and
+    // networks in PostgresFolderDAO.listSharedItems, and TestPostgresFolderDAO carries the guard.
 
     @Test
     public void testListNetworksSharedBySpecificUserSqlSelectsCertified() throws Exception {

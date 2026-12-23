@@ -76,7 +76,35 @@ flagged with the node attribute `querynode`. See
     visibility: Optional. Narrows results to one partition. (PUBLIC, PRIVATE) (default: unset, meaning everything the caller may see). PRIVATE requires authentication; UNLISTED is rejected with 400.
     type: Optional. Supports filtering results by type (NETWORK, SHORTCUT, FOLDER) (default: unset, meaning all)
 	start: Optional. Starting index for pagination (default: 0)
-	size: Optional. Number of results per page (default: 100)
+	size: Optional. Number of results per page (default: 100). A non-positive value (for example -1)
+          does not return every match; see the NOTE on `size` below.
+
+	NOTE: A non-positive `size` does not mean "every match" on this endpoint, unlike on the folder
+          and shared-with-me listings. The search index is asked for at most
+          `DefaultMaxSearchResultRows` rows, a server setting that is 100,000 unless configured
+          otherwise. A positive `size` is passed to the index as it is, so the setting is not an
+          upper bound on `size`. Whether a non-positive `size` should be refused, and whether `size`
+          should have a maximum, is undecided
+          ([#266](https://github.com/ndexbio/ndex-rest/issues/266)). Until it is decided the
+          behaviour is documented as it is, not changed: a caller may already depend on it.
+
+	NOTE: Reading every match. Request a positive `size`, advance `start` by that `size` after each
+          page, and stop when the next `start` reaches or exceeds `numFound`. With 150 matches and
+          `size=100`: after the first page the next `start` is 100, which is less than 150, so ask
+          again; after the second it is 200, so stop.
+
+          `start` and `numFound` count hits in the search index, and `numFound` is the total of the
+          whole search, not the count on the page. `files` holds only the hits of the page that
+          PostgreSQL can still return. The index is updated by queued tasks, so a file deleted from
+          the database stays a hit until its task has run, and such a hit is counted but left out of
+          `files`. With `size=2`, if the first two hits are deleted networks waiting for that, the
+          first page is empty although the third hit is a live file.
+
+          That is why the rule counts in `size` and not in files:
+          - A short or empty page is not the end.
+          - Advancing by the number of files returned asks for some hits twice.
+          - With a non-positive `size` the caller cannot tell how many hits a page covered.
+
 	Response:
 
 	200 OK: FileSearchResult with matching files

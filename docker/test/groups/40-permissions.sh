@@ -575,6 +575,80 @@ p_expect "no-grant user is excluded from a WRITE-filtered search" \
 p_expect "READ grantee still finds it without a permission filter" \
   "$(p_search "${C_AUTH}" "${D_NET}")" yes
 
+# ── "shared with me" pages with start/size (#167) ─────────────────────────────
+# userb is the fixture: the WRITE grant on P_FOLDER and the WRITE grant on D_NET above are both
+# direct, so their shared-with-me list holds a folder and a network, the two types the listing reads
+# with one ordered statement. The DAO unit tests mock JDBC, so these calls are the only place that
+# statement runs against a real database.
+s167_jq() { docker exec -i "${CONTAINER_NAME}" jq -r "$1"; }                 # stdin: a response body
+s167_get() { curl -s -u "${B_AUTH}" "${BASE_URL}/v3/files/sharing/list$1"; }  # $1: query string, or empty
+s167_ids() { s167_jq '[.[].uuid] | join(" ")'; }                             # item ids, in response order
+
+S167_ALL=$(s167_get "")
+S167_IDS=$(echo "${S167_ALL}" | s167_ids)
+S167_N=$(echo "${S167_ALL}" | s167_jq 'length')
+# Guards the comparisons below: two empty id lists would compare equal whatever the server did.
+[[ "${S167_N}" =~ ^[0-9]+$ && ${S167_N} -ge 2 ]] \
+  || api_fail "#167: expected at least two items shared with ${TEST_USER2}. Body: ${S167_ALL:0:400}"
+S167_HAS=$(echo "${S167_ALL}" | s167_jq "[.[].uuid] | (index(\"${P_FOLDER}\") != null) and (index(\"${D_NET}\") != null)")
+p_expect "#167 the bare list holds the shared folder and the shared network" "${S167_HAS}" true
+
+# One order for the whole list, newest first, folders and networks interleaved. The listing used to
+# return every folder and then every network.
+S167_SORTED=$(echo "${S167_ALL}" | s167_jq '[.[].modificationTime] as $t | $t == ($t | sort | reverse)')
+p_expect "#167 the list is ordered by modification time, newest first" "${S167_SORTED}" true
+
+# The folder arm of the statement pads the network-only columns with NULLs. They must stay absent
+# from a folder entry instead of turning into false, and each arm must still report its permission:
+# one is a varchar column and the other an enum.
+S167_FOLDER=$(echo "${S167_ALL}" | s167_jq ".[] | select(.uuid==\"${P_FOLDER}\") | [.type, .permission, has(\"isReadOnly\"), has(\"isCertified\"), has(\"edges\")] | join(\" \")")
+p_expect "#167 a shared folder entry has its permission and no network fields" "${S167_FOLDER}" "FOLDER WRITE false false false"
+S167_NET=$(echo "${S167_ALL}" | s167_jq ".[] | select(.uuid==\"${D_NET}\") | [.type, .permission, has(\"isReadOnly\"), has(\"isCertified\")] | join(\" \")")
+p_expect "#167 a shared network entry has its permission and its status fields" "${S167_NET}" "NETWORK WRITE true true"
+
+S167_SIZE_ALL=$(s167_get "?size=-1" | s167_ids)
+p_expect "#167 size=-1 returns the same list as no parameters" "${S167_SIZE_ALL}" "${S167_IDS}"
+
+# `limit` was declared and never applied, and at least one client library sends it when its caller
+# passes one. It must stay ignored: honouring it would cut such a response with no offset to reach
+# the rest.
+S167_LIMIT=$(s167_get "?limit=1" | s167_ids)
+p_expect "#167 limit is still ignored" "${S167_LIMIT}" "${S167_IDS}"
+
+# Pages of one, concatenated, must be the bare list: every item once, in the same order.
+S167_WALK=""
+S167_I=0
+while [[ ${S167_I} -lt ${S167_N} ]]; do
+  S167_PAGE=$(s167_get "?start=${S167_I}&size=1" | s167_ids)
+  S167_WALK="${S167_WALK}${S167_WALK:+ }${S167_PAGE}"
+  S167_I=$((S167_I+1))
+done
+p_expect "#167 pages of one, concatenated, are the bare list" "${S167_WALK}" "${S167_IDS}"
+
+S167_PAST=$(s167_get "?start=${S167_N}&size=5")
+p_expect "#167 a start past the last item returns an empty array" "${S167_PAST}" "[]"
+p_expect "#167 a start past the last item is not an error" \
+  "$(p_code "${B_AUTH}" GET "${BASE_URL}/v3/files/sharing/list?start=${S167_N}&size=5")" 200
+p_expect "#167 a negative start is rejected" \
+  "$(p_code "${B_AUTH}" GET "${BASE_URL}/v3/files/sharing/list?start=-1")" 400
+
+# A start or size that is not a whole number is the caller's mistake: 400, not the 500 the server's
+# catch-all gave when JAX-RS converted these values. Only a deployed server shows the difference; the
+# unit tests' mock dispatcher answers 404 for the old failure unless the catch-all is registered.
+for S167_BAD in "start=abc" "size=abc" "start=1.5" "size=2147483648"; do
+  p_expect "#167 ${S167_BAD} is rejected as a bad request" \
+    "$(p_code "${B_AUTH}" GET "${BASE_URL}/v3/files/sharing/list?${S167_BAD}")" 400
+done
+# The same two parameters, and the same conversion, on the other endpoints that page with them.
+p_expect "#167 the folder listing rejects size=abc as a bad request" \
+  "$(p_code "${A_AUTH}" GET "${BASE_URL}/v3/files/folders/${P_FOLDER}/list?size=abc")" 400
+S167_SEARCH_BAD=$(curl -s -o /dev/null -w '%{http_code}' -X POST -u "${A_AUTH}" -H 'Content-Type: application/json' \
+  -d '{"searchString":"*"}' "${BASE_URL}/v3/search/files?start=abc")
+p_expect "#167 the file search rejects start=abc as a bad request" "${S167_SEARCH_BAD}" 400
+# An empty value is the parameter left out, for start as it always was for size.
+S167_EMPTY=$(s167_get "?start=&size=" | s167_ids)
+p_expect "#167 empty start and size mean the parameters were left out" "${S167_EMPTY}" "${S167_IDS}"
+
 # Revoking the only grant removes it from all three surfaces at once, with no reindex.
 D_REVOKE=$(curl -s -o /dev/null -w '%{http_code}' -X POST -u "${A_AUTH}" -H 'Content-Type: application/json' \
   -d "{\"files\":{\"${D_NET}\":\"NETWORK\"},\"members\":{\"${P_UID3}\":null}}" \
