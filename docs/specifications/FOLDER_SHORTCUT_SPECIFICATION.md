@@ -331,6 +331,13 @@ In the API, we will add a new **files** endpoint in NDEx to handle folders and s
   * A Folder cannot be moved into itself or into a Folder inside it. That answers `400`.
   * All or nothing. Every file is written in one transaction. If one is refused, none is moved.
   * `files` must name at least one file, and every file must have a type; otherwise `400`.
+  * A `targetFolder` that is an empty string, or holds only white space, answers `400`. It is not
+    read as `null`. The JSON reader turns an empty string into a null UUID, and in this request
+    `null` is a destination, so a client that sent `""` by mistake would move every file it listed
+    to the Home folder, and a Folder moved there loses the access it inherited from the Folder it
+    was in. `MoveFilesRequest` therefore takes the value as a string, reports an empty one to the
+    route, and hands any other to the UUID reader a UUID field uses, so nothing changes for a value
+    that is a UUID or for one that is not.
   * A moved Folder or Shortcut gets a new modification time and a moved Network does not. That is
     what the `PUT` routes and `POST /v3/batch/networks/move` do, so an item is left the same
     whichever route moved it.
@@ -364,6 +371,9 @@ In the API, we will add a new **files** endpoint in NDEx to handle folders and s
   * The request class, `MoveFilesRequest`, is in ndex-rest and not in ndex-object-model with the
     other request bodies, so that the route did not have to wait for a release of the model.
   * The MCP `manage_folder` tool cannot move a Folder to the Home folder.
+  * `POST /v3/batch/networks/move` still reads an empty `targetFolder` as the Home folder. Its
+    body is `MoveNetworksRequest` in ndex-object-model, and the route is in use, so it was left as
+    it is. The two routes differ here until that one is changed.
     
 * Set visibility on file `POST /v3/batch/files/setvisibility`
 

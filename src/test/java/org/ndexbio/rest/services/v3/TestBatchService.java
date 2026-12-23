@@ -23,6 +23,7 @@ import org.ndexbio.model.object.network.VisibilityType;
 import org.ndexbio.rest.Configuration;
 import org.ndexbio.rest.TestConfigHelper;
 import org.ndexbio.rest.exceptions.mappers.BadRequestExceptionMapper;
+import org.ndexbio.rest.exceptions.mappers.DefaultExceptionMapper;
 import org.ndexbio.rest.exceptions.mappers.NdexExceptionMapper;
 import org.ndexbio.rest.exceptions.mappers.UnauthorizedOperationExceptionMapper;
 
@@ -470,6 +471,35 @@ public class TestBatchService {
         }
     }
 
+    /**
+     * An empty targetFolder is not the top level (review of #234). Read into a UUID, an empty string
+     * arrives as null, and null is a destination here, so a client that sent one by mistake would
+     * move everything it listed to the top level. It is refused with 400 and no DAO is opened.
+     *
+     * <p>DefaultExceptionMapper is registered as the deployed app registers it. Without the check,
+     * the route goes on to open a DAO for the move; the factory here hands none out, and that
+     * mapper turns the failure into a 500 that says so.</p>
+     */
+    @Test
+    public void testMoveFiles_emptyTargetFolder_refusedWith400AndNotReadAsTheTopLevel() throws Exception {
+        signIn(true);
+        dispatcher.getProviderFactory().registerProvider(DefaultExceptionMapper.class);
+        // The last is a tab and a line feed, written as JSON escapes.
+        for (String empty : new String[] { "", "   ", "\\t\\n" }) {
+            DAOFactory factory = folderDaosOnly();   // none may be opened
+            response = new MockHttpResponse();
+
+            postMoveFiles(filesJson("\"targetFolder\":\"" + empty + "\",", FOLDER, "FOLDER"));
+
+            assertEquals("targetFolder \"" + empty + "\": " + response.getContentAsString(),
+                    Status.BAD_REQUEST.getStatusCode(), response.getStatus());
+            assertTrue("the answer must name the field: " + response.getContentAsString(),
+                    response.getContentAsString().contains("targetFolder"));
+            verify(factory);
+            assertEquals("a refused request must not touch the index", 0, reindexed.size());
+        }
+    }
+
     /** Nobody signed in is a 401, not the 500 that an NdexException would be mapped to. */
     @Test
     public void testMoveFiles_notSignedIn_refusedWith401() throws Exception {
@@ -500,6 +530,16 @@ public class TestBatchService {
         io.swagger.v3.oas.models.media.Schema<?> body = document.getComponents().getSchemas().get("MoveFilesRequest");
         assertTrue("targetFolder must be documented", body.getProperties().containsKey("targetFolder"));
         assertTrue("files must be documented", body.getProperties().containsKey("files"));
+        // The body's targetFolder is read through a setter that takes a string, so that an empty
+        // one can be refused. The document must still say it is a UUID, and must not list what the
+        // class keeps to remember that the string was empty.
+        io.swagger.v3.oas.models.media.Schema<?> targetFolder = body.getProperties().get("targetFolder");
+        assertEquals("string", targetFolder.getType());
+        assertEquals("uuid", targetFolder.getFormat());
+        assertEquals("only the two fields of the body are documented: " + body.getProperties().keySet(),
+                2, body.getProperties().size());
+        assertTrue("the 400 must say an empty targetFolder is refused: " + move.getResponses().get("400").getDescription(),
+                move.getResponses().get("400").getDescription().contains("empty string"));
         assertTrue("the description must say this is how to reach the top level: " + move.getDescription(),
                 move.getDescription().contains("top level"));
     }

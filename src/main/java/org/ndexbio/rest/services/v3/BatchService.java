@@ -236,7 +236,9 @@ public class BatchService extends NdexService {
 	                  - targetFolder: UUID of the folder to move the files into. null, or left out, means
 	                    the top level of the caller's account. **This is the request that moves a folder
 	                    or a shortcut back to the top level**; a PUT on the folder or shortcut with no
-	                    parent leaves it where it is.
+	                    parent leaves it where it is. An empty string is not null: it is refused with
+	                    400, so that a destination sent empty by mistake does not move the files to the
+	                    top level.
 	                  - files: Required. A map from the UUID of each file to its type (NETWORK, FOLDER or
 	                    SHORTCUT), the same map POST /v3/batch/files/setvisibility takes. Must not be
 	                    empty.
@@ -260,8 +262,9 @@ public class BatchService extends NdexService {
 	)
 	@ApiResponses(value = {
 	        @ApiResponse(responseCode = "204", description = "Every file listed was moved"),
-	        @ApiResponse(responseCode = "400", description = "No files given, a file without a type, or a "
-	                + "folder moved into itself or into a folder inside it. Nothing was moved."),
+	        @ApiResponse(responseCode = "400", description = "No files given, a file without a type, a "
+	                + "targetFolder that is an empty string, or a folder moved into itself or into a "
+	                + "folder inside it. Nothing was moved."),
 	        @ApiResponse(responseCode = "401", description = "Not authenticated, a file the caller does not "
 	                + "own, or a target folder the caller cannot write to. Nothing was moved.")
 	})
@@ -273,6 +276,14 @@ public class BatchService extends NdexService {
 	        if (file.getValue() == null) {
 	            throw new BadRequestException("File " + file.getKey() + " has no type. Use NETWORK, FOLDER or SHORTCUT.");
 	        }
+	    }
+	    // An empty string reaches here as a null targetFolder, and null is the top level. It is
+	    // refused and not read as null: a client that sent it by mistake would otherwise move every
+	    // file it listed there. Refused here, like the two mistakes above, so that the answer is
+	    // this route's own and says what to send instead.
+	    if (request.hasBlankTargetFolder()) {
+	        throw new BadRequestException("targetFolder is an empty string. Give the UUID of a folder, or "
+	                + "null (or leave targetFolder out) for the top level.");
 	    }
 
 	    User user = getLoggedInUser();

@@ -1123,6 +1123,12 @@ M_ANON_HTTP=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: a
 p_expect "an anonymous caller cannot move anything" "${M_ANON_HTTP}" 401
 w_expect "a request that names no file is refused" 400 \
   "${A_AUTH}" POST "${M_MOVE}" '{"targetFolder":null,"files":{}}'
+# An empty string is not null. The JSON reader turns it into a null UUID, which this route would
+# take for the top level and move the folder out of the box.
+w_expect "an empty targetFolder is refused, not read as the top level" 400 \
+  "${A_AUTH}" POST "${M_MOVE}" "{\"targetFolder\":\"\",\"files\":{\"${M_F}\":\"FOLDER\"}}"
+w_expect "so is one that holds only spaces" 400 \
+  "${A_AUTH}" POST "${M_MOVE}" "{\"targetFolder\":\"  \",\"files\":{\"${M_F}\":\"FOLDER\"}}"
 p_expect "the folder is still where the last accepted request put it" "$(m_parent folder "${M_F}")" "${M_BOX}"
 
 # Every accepted move queued a re-index; let those finish before the server is restarted below.

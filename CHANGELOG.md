@@ -38,6 +38,11 @@ moved. [#234](https://github.com/ndexbio/ndex-rest/issues/234)
   - The body is `{"targetFolder": <uuid or null>, "files": {"<uuid>": "<type>"}}`. A `targetFolder`
   that is `null`, or left out, is the top level of the caller's account. A type is `NETWORK`,
   `FOLDER` or `SHORTCUT`, and one request can mix them. It answers `204`.
+  - **An empty `targetFolder` is refused with `400`; it is not read as `null`.** The JSON reader
+  turns `""` into a null UUID, and `null` here is a destination, so a client that sent an empty
+  string by mistake would have moved everything it listed to the top level, and a folder moved
+  there loses the access it inherited from the folder it was in. `POST /v3/batch/networks/move`
+  is unchanged and still reads `""` as the top level.
   - **All or nothing.** If any file is refused, none is moved.
   - The caller must own every file (`401` otherwise), and must own the target folder or hold
   `write` on it (`401` otherwise; the top level needs no check). A folder cannot be moved into
