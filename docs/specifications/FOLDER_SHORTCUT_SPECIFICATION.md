@@ -387,6 +387,13 @@ In the API, we will add a new **files** endpoint in NDEx to handle folders and s
     task that writes the index does this for every route that queues it. This route leaves the
     most time, because it queues after the whole request has committed
     ([#276](https://github.com/ndexbio/ndex-rest/issues/276)).
+  * The re-index of the moved files is recorded after the move has committed, one task for each
+    file. If the server stops in between, or a task cannot be recorded, the files stay moved and
+    no re-index is waiting for them
+    ([#280](https://github.com/ndexbio/ndex-rest/issues/280)). A re-index that is recorded and
+    still queued when the server restarts is not run either
+    ([#279](https://github.com/ndexbio/ndex-rest/issues/279)). Every route that queues a re-index
+    shares both.
     
 * Set visibility on file `POST /v3/batch/files/setvisibility`
 
