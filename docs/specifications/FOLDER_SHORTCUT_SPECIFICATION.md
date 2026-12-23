@@ -137,6 +137,7 @@ These are the requests the rule applies to, with the field that names the destin
 | `PUT /v3/files/shortcuts/{shortcutid}` | `parent`, when it differs from the Shortcut's current parent |
 | `POST /v3/files/copy` (Network or Shortcut) | `targetId` |
 | `POST /v3/batch/networks/move` | `targetFolder` |
+| `POST /v3/batch/files/move` | `targetFolder` |
 | `POST /v3/networks` | `folderId` query parameter |
 | `POST /v2/networkset/{networksetid}/members` | the network set, which is a Folder: `networksetid` is its UUID, and each member is added as a Shortcut in it |
 | `POST /v3/files/trash/restore` | the Folder the item was in. If the caller cannot write to it, the item is restored to their Home folder instead of being refused. |
@@ -306,6 +307,63 @@ In the API, we will add a new **files** endpoint in NDEx to handle folders and s
 
   The caller must own every network, and must own the target folder or have `write` on it; see
   [Putting an item into a folder](#putting-an-item-into-a-folder).
+
+* Move files of any type `POST /v3/batch/files/move`
+
+  Body:
+
+  ```
+  {
+     "targetFolder": <uuid> or null,   // null, or left out: the Home folder
+     "files": { <uuid>: <type>, ... }  // type is NETWORK, FOLDER or SHORTCUT
+  }
+  ```
+
+  Response: 204 No Content
+
+  Moves Networks, Folders and Shortcuts, in any mix, into one Folder or to the caller's Home
+  folder. **This is the request that moves a Folder or a Shortcut back to the Home folder.**
+
+  * The caller must own every file listed. A file that is not theirs, is in the trash, does not
+    exist, or is not of the type given answers `401`, without saying which of these it is.
+  * The destination follows [Putting an item into a folder](#putting-an-item-into-a-folder). The
+    Home folder needs no check.
+  * A Folder cannot be moved into itself or into a Folder inside it. That answers `400`.
+  * All or nothing. Every file is written in one transaction. If one is refused, none is moved.
+  * `files` must name at least one file, and every file must have a type; otherwise `400`.
+  * A moved Folder or Shortcut gets a new modification time and a moved Network does not. That is
+    what the `PUT` routes and `POST /v3/batch/networks/move` do, so an item is left the same
+    whichever route moved it.
+
+  **Why it is a route of its own**
+  ([#234](https://github.com/ndexbio/ndex-rest/issues/234)). Before 3.0.8 a `PUT` on a Folder or a
+  Shortcut wrote `parent` on every request, so a request without one moved the item to the Home
+  folder. That also made every rename a move
+  ([#211](https://github.com/ndexbio/ndex-rest/issues/211)), and 3.0.8 changed `PUT` to leave the
+  item where it is when `parent` is left out or `null`. From then on no request could ask for the
+  Home folder, and the `PUT` still answered `204`. Three ways to bring it back were weighed:
+
+  * Tell `"parent": null` apart from a `parent` that is left out. This would move the item again
+    for every client that sends `"parent": null` with a rename, which is the defect 3.0.8 fixed.
+  * Accept the literal `home` as `parent`. `parent` is a UUID in `FolderRequest` and
+    `ShortcutRequest`, so this needs a change to ndex-object-model, or a body those classes
+    cannot express.
+  * A route where `targetFolder` names the destination, so that `null` can mean nothing but the
+    Home folder, as it already does in `POST /v3/batch/networks/move`. This is the one chosen.
+
+  **It overlaps with three other routes.** `PUT /v3/files/folders/<UUID>` and
+  `PUT /v3/files/shortcuts/<UUID>` still move an item into a Folder, and
+  `POST /v3/batch/networks/move` still moves Networks. They are unchanged because clients use
+  them. What only this route does is the Home folder for Folders and Shortcuts, and several types
+  in one request. A change to the rules for moving has to be made in all four.
+
+  Not covered:
+
+  * The number of files in one request is not limited, as in `POST /v3/batch/networks/move` and
+    `POST /v3/batch/files/setvisibility`.
+  * The request class, `MoveFilesRequest`, is in ndex-rest and not in ndex-object-model with the
+    other request bodies, so that the route did not have to wait for a release of the model.
+  * The MCP `manage_folder` tool cannot move a Folder to the Home folder.
     
 * Set visibility on file `POST /v3/batch/files/setvisibility`
 
@@ -425,6 +483,9 @@ In the API, we will add a new **files** endpoint in NDEx to handle folders and s
   [Putting an item into a folder](#putting-an-item-into-a-folder), and a request that sends the
   `parent` the folder is already in is a rename, not a move.
 
+  This request cannot move a folder to the Home folder: a `parent` that is left out or `null` is
+  not a move. Use `POST /v3/batch/files/move` with `targetFolder` `null`.
+
 * Copy a network or folder `POST /v3/files/copy`
 
   Body:
@@ -453,6 +514,9 @@ In the API, we will add a new **files** endpoint in NDEx to handle folders and s
 
   Each field is optional. A request that leaves one out does not change it. Moving follows
   [Putting an item into a folder](#putting-an-item-into-a-folder).
+
+  This request cannot move a shortcut to the Home folder: a `parent` that is left out or `null`
+  is not a move. Use `POST /v3/batch/files/move` with `targetFolder` `null`.
 
 * Get a folder object `GET /v3/files/folders/<uuid>`
     

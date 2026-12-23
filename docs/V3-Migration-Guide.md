@@ -72,6 +72,10 @@ as real children:
 
 - `POST /v3/batch/networks/move` — bulk reparent (target folder + list of network UUIDs, owner
   only). No content transfer; this is the normal way to fix up a migrated folder.
+- `POST /v3/batch/files/move` — the same for networks, folders and shortcuts together (target
+  folder + a map from each UUID to `NETWORK`, `FOLDER` or `SHORTCUT`, owner only), all or nothing.
+  A `null` target folder is the top level of your account. This is the only request that moves a
+  folder or a shortcut back to the top level: a `PUT` on it with no `parent` leaves it where it is.
 - `?folderId=` on v3 network create (`POST /v3/networks`) — places a network in a folder as you
   write it. Updating a network does not take it; move an existing network with the batch move above.
 

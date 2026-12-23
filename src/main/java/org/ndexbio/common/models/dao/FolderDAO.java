@@ -63,6 +63,30 @@ public interface FolderDAO extends AutoCloseable {
 	DeletedFileIds deleteFolder(UUID folderId, boolean force, boolean permanent) throws SQLException, NdexException;
 	
 	void updateFolder(UUID folderId, String name, UUID parentId, UUID ownerId, String description) throws SQLException, JsonProcessingException, NdexException;
+
+	/**
+	 * Moves one live item that {@code ownerId} owns into {@code targetFolder}, or to the top level of
+	 * the owner's account when {@code targetFolder} is null (issue #234). Folders, shortcuts and
+	 * networks are all moved through this DAO so that a request naming several of them writes them
+	 * in one transaction.
+	 *
+	 * <p>Unlike {@link #updateFolder}, a null parent is written: here it is the destination, not a
+	 * field the request left out.</p>
+	 *
+	 * <p>It checks nothing about the destination. The caller must have called
+	 * {@link #lockFolderIfWritable} first, in this transaction, and for a folder must have ruled out
+	 * with {@link #isDescendantOf} that the destination is the folder itself or inside it.</p>
+	 *
+	 * <p>A folder or shortcut gets a new modification time and a network does not, which is what
+	 * {@code updateFolder}, {@code ShortcutDAO.updateShortcut} and {@code NetworkDAO.setNetworkFolder}
+	 * do, so an item is left the same whichever route moved it.</p>
+	 *
+	 * @return the item's visibility, which the caller needs to re-index it, or null if nothing was
+	 *         moved: {@code ownerId} owns no live item of that type with that id. That is one answer
+	 *         for an id that is not in use, an item in the trash, an item of another type and an item
+	 *         that belongs to someone else, so it does not reveal which.
+	 */
+	VisibilityType moveItem(UUID itemId, FileType type, UUID ownerId, UUID targetFolder) throws SQLException;
 	
 	FileCount getFolderChildCounts(UUID folderId) throws SQLException;
 

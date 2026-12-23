@@ -55,6 +55,7 @@ import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 
 import org.ndexbio.common.importexport.ImporterExporterEntry;
+import org.ndexbio.common.models.dao.FolderDAO;
 import org.ndexbio.common.models.dao.NetworkDAO;
 import org.ndexbio.common.models.dao.postgresql.PostgresNetworkDAO;
 import org.ndexbio.common.models.dao.postgresql.TaskDAO;
@@ -63,6 +64,7 @@ import org.ndexbio.model.exceptions.BadRequestException;
 import org.ndexbio.model.exceptions.ForbiddenOperationException;
 import org.ndexbio.model.exceptions.NdexException;
 import org.ndexbio.model.exceptions.ObjectNotFoundException;
+import org.ndexbio.model.exceptions.UnauthorizedOperationException;
 import org.ndexbio.model.object.FileType;
 import org.ndexbio.model.object.MoveNetworksRequest;
 import org.ndexbio.model.object.NetworkExportRequestV2;
@@ -91,6 +93,8 @@ import com.fasterxml.jackson.databind.JsonMappingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.responses.ApiResponse;
+import io.swagger.v3.oas.annotations.responses.ApiResponses;
 
 @Path("/v3/batch")
 public class BatchService extends NdexService {
@@ -198,6 +202,144 @@ public class BatchService extends NdexService {
 	    return ;
 	}
 	
+	/**
+	 * Moves files of any type into a folder, or to the top level of the caller's account (issue #234).
+	 *
+	 * <p><b>Why this route exists.</b> Since 3.0.8 a {@code PUT} on a folder or a shortcut leaves the
+	 * item where it is when {@code parent} is left out or null, so that renaming does not move it
+	 * (#211). A null {@code parent} had also been the only way to ask for the top level, and nothing
+	 * replaced it. Giving null that meaning back would move the item again for every client that
+	 * sends {@code "parent": null} with a rename. So the top level is asked for here, where
+	 * {@code targetFolder} names the destination and null can mean nothing else, as it already does
+	 * in {@link #moveNetworksToFolder}.</p>
+	 *
+	 * <p><b>It overlaps with three other routes on purpose.</b> The two {@code PUT} routes still move
+	 * a folder or a shortcut into a folder, and {@link #moveNetworksToFolder} still moves networks.
+	 * They are left as they are because clients use them. What only this route does is the top
+	 * level for folders and shortcuts, and several types in one request.</p>
+	 *
+	 * <p><b>All or nothing.</b> Every item is written through one {@code FolderDAO}, in one
+	 * transaction, committed once. An item that is refused ends the request with nothing moved.
+	 * That is why networks and shortcuts are not moved through their own DAOs here: each DAO has its
+	 * own connection.</p>
+	 */
+	@POST
+	@Path("/files/move")
+	@Consumes(MediaType.APPLICATION_JSON)
+	@Operation(
+	    summary = "Move files to a folder or to the top level",
+	    description = """
+	                  Moves networks, folders and shortcuts, in any mix, into one folder or to the top level
+	                  of the caller's account (the "home" folder).
+
+	                  Request Body:
+	                  - targetFolder: UUID of the folder to move the files into. null, or left out, means
+	                    the top level of the caller's account. **This is the request that moves a folder
+	                    or a shortcut back to the top level**; a PUT on the folder or shortcut with no
+	                    parent leaves it where it is.
+	                  - files: Required. A map from the UUID of each file to its type (NETWORK, FOLDER or
+	                    SHORTCUT), the same map POST /v3/batch/files/setvisibility takes. Must not be
+	                    empty.
+
+	                  Rules:
+	                  - The caller must own every file listed. A file that is not theirs, is in the trash,
+	                    does not exist, or is not of the type given is refused with 401, without saying
+	                    which of these it is.
+	                  - The caller must own the target folder or hold WRITE on it, granted on the folder
+	                    itself or inherited from a folder above it; otherwise the request is refused with
+	                    401. A target folder that does not exist or is in the trash is refused the same
+	                    way, including one moved to the trash while the request is running. The top level
+	                    needs no check.
+	                  - A folder cannot be moved into itself or into a folder inside it (400).
+	                  - All or nothing: if any file is refused, no file is moved.
+
+	                  Moving a folder into a folder, a shortcut into a folder, or networks anywhere can
+	                  also be done with PUT /v3/files/folders/{folderid}, PUT /v3/files/shortcuts/{shortcutid}
+	                  and POST /v3/batch/networks/move. Those routes are unchanged.
+	                  """
+	)
+	@ApiResponses(value = {
+	        @ApiResponse(responseCode = "204", description = "Every file listed was moved"),
+	        @ApiResponse(responseCode = "400", description = "No files given, a file without a type, or a "
+	                + "folder moved into itself or into a folder inside it. Nothing was moved."),
+	        @ApiResponse(responseCode = "401", description = "Not authenticated, a file the caller does not "
+	                + "own, or a target folder the caller cannot write to. Nothing was moved.")
+	})
+	public void moveFiles(final MoveFilesRequest request) throws Exception {
+	    if (request == null || request.getFiles() == null || request.getFiles().isEmpty()) {
+	        throw new BadRequestException("Request must contain a non-empty map of file UUIDs to file types.");
+	    }
+	    for (Map.Entry<UUID, FileType> file : request.getFiles().entrySet()) {
+	        if (file.getValue() == null) {
+	            throw new BadRequestException("File " + file.getKey() + " has no type. Use NETWORK, FOLDER or SHORTCUT.");
+	        }
+	    }
+
+	    User user = getLoggedInUser();
+	    if (user == null || user.getExternalId() == null) {
+	        throw new UnauthorizedOperationException("You must be logged in to move files.");
+	    }
+	    UUID userId = user.getExternalId();
+
+	    // Owning a file only authorizes taking it out of where it is; writing it into the destination
+	    // has to be authorized against that folder as well. A null target is the top level of the
+	    // caller's own account and needs no check.
+	    UUID targetFolder = request.getTargetFolder();
+	    FolderWriteGuard.requireWritable(targetFolder, userId);
+
+	    // In a fixed order, so that two requests naming the same files lock their rows in the same
+	    // order and one waits for the other, where two orders could deadlock.
+	    Map<UUID, FileType> files = new TreeMap<>(request.getFiles());
+
+	    Map<UUID, VisibilityType> moved = new LinkedHashMap<>();
+	    try (FolderDAO dao = Configuration.getInstance().getDAOFactory().getFolderDAO()) {
+	        // The guard above answered on another connection; establish it again where the parents
+	        // are written, before the first of them.
+	        if (!dao.lockFolderIfWritable(targetFolder, userId)) {
+	            throw FolderWriteGuard.denied();
+	        }
+	        for (Map.Entry<UUID, FileType> file : files.entrySet()) {
+	            UUID fileId = file.getKey();
+	            FileType type = file.getValue();
+
+	            // Must come before the write: once a folder's parent is inside it, the walk down the
+	            // tree that this check makes would not end. Ownership is asked first, so that a caller
+	            // learns nothing about where a folder that is not theirs sits in the tree. The top
+	            // level is inside nothing.
+	            if (type == FileType.FOLDER && targetFolder != null) {
+	                if (!dao.isFolderOwner(fileId, userId)) {
+	                    throw notTheOwner(type, fileId);
+	                }
+	                if (dao.isDescendantOf(fileId, targetFolder)) {
+	                    throw new BadRequestException("Cannot move folder " + fileId
+	                            + " into itself or into a folder inside it.");
+	                }
+	            }
+
+	            VisibilityType visibility = dao.moveItem(fileId, type, userId, targetFolder);
+	            if (visibility == null) {
+	                // Leaving without a commit: the files moved so far in this request go back.
+	                throw notTheOwner(type, fileId);
+	            }
+	            moved.put(fileId, visibility);
+	        }
+	        dao.commit();
+	    }
+
+	    // Search filters by the folder recorded on each index document, so a move that does not
+	    // re-index leaves the file findable under the folder it just left. Enqueued after the commit
+	    // so the task reads the new parent. createOnly is false, as in the routes this one overlaps.
+	    for (Map.Entry<UUID, VisibilityType> e : moved.entrySet()) {
+	        createFileIndex(e.getKey(), user, e.getValue(), files.get(e.getKey()), false);
+	    }
+	}
+
+	/** One answer for a file that is not the caller's, is in the trash, is of another type or does not exist. */
+	private static UnauthorizedOperationException notTheOwner(FileType type, UUID fileId) {
+	    return new UnauthorizedOperationException("Signed in user does not own a "
+	            + type.toString().toLowerCase() + " with the id " + fileId + ".");
+	}
+
     @POST
     @Path("/files/setvisibility")
     @Operation(summary = "Set File Visibility", description = "Set the visibility (PUBLIC or PRIVATE) for a batch of files (networks, folders, etc.). User must be the owner of the files.")

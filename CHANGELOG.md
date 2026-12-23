@@ -29,6 +29,30 @@ oldest first, the same way `DELETE /v3/files/trash/{uuid}` does, network files i
   server from a host in `ALLOWED_ADMIN_HOSTS`. A request that came through the web proxy is refused.
   - It is a dry run unless called with `dryRun=false`, and it cannot be asked to delete anything
   younger than `TrashRetentionDays`.
+- **A folder or a shortcut can be moved back to the top level again, with the new
+`POST /v3/batch/files/move`.** Since 3.0.8 no request could do it. A `PUT` on a folder or a shortcut
+leaves the item where it is when `parent` is left out or `null`, so that renaming does not move it
+([#211](https://github.com/ndexbio/ndex-rest/issues/211)), and that had also been the only way to
+ask for the top level. The `PUT` still answered `204`, so a client could not tell that nothing had
+moved. [#234](https://github.com/ndexbio/ndex-rest/issues/234)
+  - The body is `{"targetFolder": <uuid or null>, "files": {"<uuid>": "<type>"}}`. A `targetFolder`
+  that is `null`, or left out, is the top level of the caller's account. A type is `NETWORK`,
+  `FOLDER` or `SHORTCUT`, and one request can mix them. It answers `204`.
+  - **All or nothing.** If any file is refused, none is moved.
+  - The caller must own every file (`401` otherwise), and must own the target folder or hold
+  `write` on it (`401` otherwise; the top level needs no check). A folder cannot be moved into
+  itself or into a folder inside it (`400`).
+  - **Clients must change to use it.** Sending a `PUT` with no `parent` moved an item to the top
+  level before 3.0.8 and has done nothing since. A client that offers "move to the top level" for
+  a folder or a shortcut has to call this route for it. The issue names the NDEx 3 web app and
+  `@js4cytoscape/ndex-client`; neither was changed or checked here.
+  - **The existing routes are unchanged**, and the new route overlaps with them:
+  `PUT /v3/files/folders/{folderid}` and `PUT /v3/files/shortcuts/{shortcutid}` still move an item
+  into a folder, and `POST /v3/batch/networks/move` still moves networks. `null` was not given its
+  old meaning back on the `PUT` routes, because a client that sends `"parent": null` with a rename
+  would then move the item again.
+  - The MCP `manage_folder` tool still cannot move a folder to the top level. Its description of
+  `parent` said that leaving it out did so on an update; it now says the folder stays where it is.
 
 ### Changed
 
