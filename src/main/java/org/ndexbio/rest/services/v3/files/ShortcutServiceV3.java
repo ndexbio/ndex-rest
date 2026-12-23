@@ -209,6 +209,9 @@ public class ShortcutServiceV3 extends NdexService {
 			description = """
                           Updates the shortcut's name or parent folder. Each is optional and independent:
                           a field the request omits is left as it is, so renaming a shortcut does not move it.
+
+                          This request cannot move a shortcut to the top level: a parent that is omitted or
+                          null is not a move. Use POST /v3/batch/files/move with targetFolder null.
                           
                           Database Tables:
                           - shortcut: Updates name and/or parent folder

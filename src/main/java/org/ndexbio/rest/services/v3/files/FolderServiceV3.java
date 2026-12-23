@@ -322,6 +322,8 @@ public class FolderServiceV3 extends NdexService {
                           Request Body:
                           - name: Optional. New name for the folder. Omit it to leave the name unchanged.
                           - parent: Optional. New parent folder UUID. Omit it to leave the folder where it is.
+                            This request cannot move a folder to the top level: a parent that is omitted or
+                            null is not a move. Use POST /v3/batch/files/move with targetFolder null.
                             You must own the new parent folder or hold WRITE on it, granted on the folder itself or
                             inherited from a folder above it; otherwise the request is refused with 401. A parent
                             that does not exist or is in the trash is refused the same way, including one moved to

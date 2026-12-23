@@ -28,6 +28,7 @@ import org.ndexbio.model.exceptions.ObjectNotFoundException;
 import org.ndexbio.model.exceptions.ForbiddenOperationException;
 import org.ndexbio.model.object.FileType;
 import org.ndexbio.model.object.Permissions;
+import org.ndexbio.model.object.network.VisibilityType;
 
 public class TestPostgresFolderDAO {
 
@@ -1364,5 +1365,77 @@ public class TestPostgresFolderDAO {
             assertTrue(dependents + " must precede the network delete", at >= 0 && at < deleteNetworks);
             assertEquals(NETWORK, jdbc.issued(dependents).get(0).binds().get(1));
         }
+    }
+
+    // ---------- moveItem (issue #234) ----------
+
+    /**
+     * Each type is written to its own table, in this DAO's transaction, and ownership and "not in the
+     * trash" are conditions of the update itself. A folder and a shortcut get a new modification
+     * time and a network does not, as in the routes that already move them.
+     */
+    @Test
+    public void moveItemWritesTheParentOnTheTableOfTheType() throws Exception {
+        Object[][] cases = {
+                { FileType.FOLDER, "UPDATE folder SET parent = ?, modification_time = ? WHERE" },
+                { FileType.SHORTCUT, "UPDATE shortcut SET parent = ?, modification_time = ? WHERE" },
+                { FileType.NETWORK, "UPDATE network SET parent = ? WHERE" } };
+        for (Object[] c : cases) {
+            FileType type = (FileType) c[0];
+            FakeJdbc jdbc = new FakeJdbc().rows(new String[] { "RETURNING visibility" }, FakeJdbc.row("PUBLIC"));
+
+            VisibilityType moved = new PostgresFolderDAO(jdbc.connection()).moveItem(SUBFOLDER, type, USER, FOLDER);
+
+            assertEquals(type + " reports the visibility of the row it moved", VisibilityType.PUBLIC, moved);
+            assertEquals(type + " is moved by one statement", 1, jdbc.issued().size());
+            FakeJdbc.Issued update = jdbc.issued().get(0);
+            assertTrue(update.sql(), update.sql().startsWith((String) c[1]));
+            assertTrue(update.sql(), update.sql().endsWith(
+                    "WHERE \"UUID\" = ? AND owneruuid = ? AND is_deleted = false RETURNING visibility"));
+            assertEquals("the destination is the first bind", FOLDER, update.binds().get(1));
+            int last = update.binds().size();
+            assertEquals("the item", SUBFOLDER, update.binds().get(last - 1));
+            assertEquals("its owner", USER, update.binds().get(last));
+        }
+    }
+
+    /**
+     * A null destination is the top level and is written as NULL. This is what updateFolder and
+     * updateShortcut cannot do: they leave the column out when the parent is null.
+     */
+    @Test
+    public void moveItemToTheTopLevelWritesANullParent() throws Exception {
+        for (FileType type : FileType.values()) {
+            FakeJdbc jdbc = new FakeJdbc().rows(new String[] { "RETURNING visibility" }, FakeJdbc.row("PRIVATE"));
+
+            VisibilityType moved = new PostgresFolderDAO(jdbc.connection()).moveItem(SUBFOLDER, type, USER, null);
+
+            assertEquals(VisibilityType.PRIVATE, moved);
+            FakeJdbc.Issued update = jdbc.issued().get(0);
+            assertTrue(type + " must write the parent column: " + update.sql(),
+                    update.sql().contains(" SET parent = ?"));
+            // FakeJdbc records setNull(1, sqlType) as the sql type, where setObject would record a UUID.
+            assertEquals(type + " must bind NULL as the parent", java.sql.Types.OTHER, update.binds().get(1));
+        }
+    }
+
+    /**
+     * No row updated is one answer for an id that is not in use, an item in the trash, an item of
+     * another type and an item that belongs to someone else.
+     */
+    @Test
+    public void moveItemReturnsNullWhenTheOwnerHasNoLiveItemOfThatType() throws Exception {
+        FakeJdbc jdbc = new FakeJdbc();   // the update returns no row
+
+        assertEquals(null, new PostgresFolderDAO(jdbc.connection()).moveItem(SUBFOLDER, FileType.FOLDER, USER, FOLDER));
+    }
+
+    /** Null means "not moved", so a moved row that has no visibility must not be reported as null. */
+    @Test
+    public void moveItemDoesNotReportAMovedRowWithoutAVisibilityAsNotMoved() throws Exception {
+        FakeJdbc jdbc = new FakeJdbc().rows(new String[] { "RETURNING visibility" }, FakeJdbc.row((Object) null));
+
+        assertThrows(SQLException.class,
+                () -> new PostgresFolderDAO(jdbc.connection()).moveItem(NETWORK, FileType.NETWORK, USER, null));
     }
 }

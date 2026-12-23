@@ -106,7 +106,9 @@ public class ManageFolderTool {
                 "Examples: \"Signaling Networks\", \"Cancer Pathways\", \"Shared Datasets\"")
             .property("parent", new McpSchema.InputProperty("string",
                 "Optional. UUID of the parent folder under which to create or move this folder. " +
-                "Omit to place the folder at root level. " +
+                "When mode='create', omit to place the folder at root level. " +
+                "When mode='update', omit to leave the folder where it is; this tool cannot move an " +
+                "existing folder back to root level. " +
                 "Applicable when mode='create' or 'update'. " +
                 "The caller must own the parent folder or hold WRITE permission on it, granted on that " +
                 "folder or inherited from a folder above it; otherwise the request is rejected as " +

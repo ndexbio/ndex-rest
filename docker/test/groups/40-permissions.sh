@@ -1014,6 +1014,158 @@ w_db_expect "the copied network is in the folder" 1 "SELECT count(*) FROM core.n
 # The copied network is indexed in the background; let that finish before the server is restarted below.
 wait_for_task_queue_drain "the #235 network copies and the folder delete"
 
+# ── moving files of any type in one request, and back to the top level (#234) ──
+# Since 3.0.8 a PUT on a folder or a shortcut leaves it where it is when parent is left out or null,
+# so that a rename does not move it. That had also been the only way to ask for the top level, and
+# nothing replaced it. POST /v3/batch/files/move names the destination in targetFolder, where null is
+# the top level, and takes networks, folders and shortcuts in one request and one transaction.
+M_MOVE="${BASE_URL}/v3/batch/files/move"
+m_parent() { # table uuid -> uuid of the live row's parent, or "top"
+  psql_ndex "SELECT COALESCE(parent::text,'top') FROM core.$1 WHERE \\\"UUID\\\"='$2' AND is_deleted=false"
+}
+m_in_home() { # auth uuid... -> yes if the caller's home listing shows every one of them
+  local body id
+  body=$(curl -s -u "$1" "${BASE_URL}/v3/files/folders/home/list")
+  shift
+  for id in "$@"; do
+    grep -q "${id}" <<<"${body}" || { echo no; return 0; }
+  done
+  echo yes
+}
+m_sorts_before() { # uuid uuid -> true if the first sorts before the second in java.util.UUID.compareTo
+  # The route writes the files of a request in that order. It compares each half of a UUID as a
+  # signed 64-bit number, and so does shell arithmetic: a half whose top bit is set is negative in
+  # both, and sorts first.
+  local a="${1//-/}" b="${2//-/}"
+  local a_hi=$(( 16#${a:0:16} )) b_hi=$(( 16#${b:0:16} ))
+  local a_lo=$(( 16#${a:16:16} )) b_lo=$(( 16#${b:16:16} ))
+  if (( a_hi != b_hi )); then
+    if (( a_hi < b_hi )); then return 0; else return 1; fi
+  fi
+  if (( a_lo < b_lo )); then return 0; else return 1; fi
+}
+
+M_BOX=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/folders/" '{"name":"move-234-box"}')
+M_F=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/folders/" "{\"name\":\"move-234-folder\",\"parent\":\"${M_BOX}\"}")
+M_INNER=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/folders/" "{\"name\":\"move-234-inner\",\"parent\":\"${M_F}\"}")
+M_SC=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/shortcuts/" \
+  "{\"name\":\"move-234-sc\",\"parent\":\"${M_BOX}\",\"target\":\"${V3_PUB_UUID}\",\"targetType\":\"NETWORK\"}")
+M_NET=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/copy" "{\"fileId\":\"${V3_PUB_UUID}\",\"type\":\"NETWORK\",\"targetId\":\"${M_BOX}\"}")
+[[ -n "${M_BOX}" && -n "${M_F}" && -n "${M_INNER}" && -n "${M_SC}" && -n "${M_NET}" ]] \
+  || api_fail "#234: could not create the folder, subfolder, shortcut and network to move"
+M_ALL="\"${M_F}\":\"FOLDER\",\"${M_SC}\":\"SHORTCUT\",\"${M_NET}\":\"NETWORK\""
+
+# What the issue reported, and what stays true: a PUT cannot ask for the top level.
+w_expect "a PUT on a folder with a null parent is still accepted" 204 \
+  "${A_AUTH}" PUT "${BASE_URL}/v3/files/folders/${M_F}" '{"parent":null}'
+p_expect "and still leaves the folder where it is" "$(m_parent folder "${M_F}")" "${M_BOX}"
+
+# The new request: three types, one request, to the top level.
+w_expect "a folder, a shortcut and a network move to the top level in one request" 204 \
+  "${A_AUTH}" POST "${M_MOVE}" "{\"targetFolder\":null,\"files\":{${M_ALL}}}"
+p_expect "the folder is at the top level"   "$(m_parent folder "${M_F}")" top
+p_expect "the shortcut is at the top level" "$(m_parent shortcut "${M_SC}")" top
+p_expect "the network is at the top level"  "$(m_parent network "${M_NET}")" top
+p_expect "the folder took what it holds with it" "$(m_parent folder "${M_INNER}")" "${M_F}"
+p_expect "nothing is left in the folder they came from" "$(w_rows_in "${M_BOX}")" 0
+p_expect "the owner's home listing shows all three" "$(m_in_home "${A_AUTH}" "${M_F}" "${M_SC}" "${M_NET}")" yes
+
+# The same request moves into a folder.
+w_expect "the same three move into a folder in one request" 204 \
+  "${A_AUTH}" POST "${M_MOVE}" "{\"targetFolder\":\"${M_BOX}\",\"files\":{${M_ALL}}}"
+p_expect "all three are in that folder" "$(w_rows_in "${M_BOX}")" 3
+w_expect "leaving targetFolder out means the top level too" 204 \
+  "${A_AUTH}" POST "${M_MOVE}" "{\"files\":{\"${M_SC}\":\"SHORTCUT\"}}"
+p_expect "the shortcut is back at the top level" "$(m_parent shortcut "${M_SC}")" top
+
+# A folder cannot go into itself or into a folder inside it.
+w_expect "a folder cannot be moved into a folder inside it" 400 \
+  "${A_AUTH}" POST "${M_MOVE}" "{\"targetFolder\":\"${M_INNER}\",\"files\":{\"${M_F}\":\"FOLDER\"}}"
+w_expect "a folder cannot be moved into itself" 400 \
+  "${A_AUTH}" POST "${M_MOVE}" "{\"targetFolder\":\"${M_F}\",\"files\":{\"${M_F}\":\"FOLDER\"}}"
+p_expect "the refused moves left the folder where it was" "$(m_parent folder "${M_F}")" "${M_BOX}"
+
+# All or nothing. The shortcut is the caller's and could move; the other folder is not theirs.
+#
+# The shortcut has to be written before the folder is refused. The route takes the files in the
+# order of their UUIDs, whatever the order in the body. If the folder came first, the request would
+# be refused with nothing written, and this would pass on a server that does not take a write back.
+# So the two are made one after the other, and their order is checked before the request is sent.
+# A later UUID usually sorts later, because these are time-based. Once in about seven minutes the
+# field they are sorted on passes its top bit and the order turns over; a pair made across that
+# moment is made again.
+M_OWN=""
+M_NOT_MINE=""
+for M_TRY in 1 2; do
+  M_OWN=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/shortcuts/" \
+    "{\"name\":\"move-234-own-${M_TRY}\",\"target\":\"${V3_PUB_UUID}\",\"targetType\":\"NETWORK\"}")
+  M_NOT_MINE=$(w_make "${D_AUTH}" "${BASE_URL}/v3/files/folders/" "{\"name\":\"move-234-not-mine-${M_TRY}\"}")
+  [[ -n "${M_OWN}" && -n "${M_NOT_MINE}" ]] \
+    || api_fail "#234: could not create the caller's shortcut and another user's folder"
+  if m_sorts_before "${M_OWN}" "${M_NOT_MINE}"; then break; fi
+done
+M_ORDER=no
+if m_sorts_before "${M_OWN}" "${M_NOT_MINE}"; then M_ORDER=yes; fi
+p_expect "the caller's shortcut is taken before the other user's folder" "${M_ORDER}" yes
+p_expect "the caller's shortcut starts at the top level" "$(m_parent shortcut "${M_OWN}")" top
+w_expect "a request naming a file the caller does not own is refused" 401 \
+  "${A_AUTH}" POST "${M_MOVE}" "{\"targetFolder\":\"${M_BOX}\",\"files\":{\"${M_OWN}\":\"SHORTCUT\",\"${M_NOT_MINE}\":\"FOLDER\"}}"
+p_expect "and moves none of the caller's own files either" "$(m_parent shortcut "${M_OWN}")" top
+p_expect "the other user's folder is where it was" "$(m_parent folder "${M_NOT_MINE}")" top
+w_expect "a file given as another type is refused the same way" 401 \
+  "${A_AUTH}" POST "${M_MOVE}" "{\"targetFolder\":\"${M_BOX}\",\"files\":{\"${M_SC}\":\"FOLDER\"}}"
+p_expect "the folder holds what it held before the refused requests" "$(w_rows_in "${M_BOX}")" 2
+
+# The destination follows the rule of #235: own it, or hold WRITE on it.
+M_SHARED=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/folders/" '{"name":"move-234-shared"}')
+[[ -n "${M_SHARED}" ]] || api_fail "#234: could not create the shared folder"
+M_GRANT_HTTP=$(w_send "${A_AUTH}" POST "${BASE_URL}/v3/files/sharing/members" \
+  "{\"files\":{\"${M_SHARED}\":\"FOLDER\"},\"members\":{\"${P_UID2}\":\"WRITE\",\"${P_UID3}\":\"READ\"}}")
+[[ "${M_GRANT_HTTP}" =~ ^2 ]] || api_fail "#234: grant on the shared folder returned HTTP ${M_GRANT_HTTP}"
+M_B_F=$(w_make "${B_AUTH}" "${BASE_URL}/v3/files/folders/" '{"name":"move-234-writer"}')
+M_C_F=$(w_make "${C_AUTH}" "${BASE_URL}/v3/files/folders/" '{"name":"move-234-reader"}')
+[[ -n "${M_B_F}" && -n "${M_C_F}" ]] || api_fail "#234: could not create the grantees' own folders"
+w_expect "READ on the destination is not enough to move a folder into it" 401 \
+  "${C_AUTH}" POST "${M_MOVE}" "{\"targetFolder\":\"${M_SHARED}\",\"files\":{\"${M_C_F}\":\"FOLDER\"}}"
+w_expect "no grant on the destination is refused" 401 \
+  "${D_AUTH}" POST "${M_MOVE}" "{\"targetFolder\":\"${M_SHARED}\",\"files\":{\"${M_NOT_MINE}\":\"FOLDER\"}}"
+w_expect "WRITE on the destination is enough" 204 \
+  "${B_AUTH}" POST "${M_MOVE}" "{\"targetFolder\":\"${M_SHARED}\",\"files\":{\"${M_B_F}\":\"FOLDER\"}}"
+p_expect "only the WRITE grantee's folder went into the shared folder" "$(w_rows_in "${M_SHARED}")" 1
+w_expect "the shared folder's owner cannot move another user's folder out of it" 401 \
+  "${A_AUTH}" POST "${M_MOVE}" "{\"targetFolder\":null,\"files\":{\"${M_B_F}\":\"FOLDER\"}}"
+w_expect "its own owner can take it back to their top level" 204 \
+  "${B_AUTH}" POST "${M_MOVE}" "{\"targetFolder\":null,\"files\":{\"${M_B_F}\":\"FOLDER\"}}"
+p_expect "it is at its owner's top level" "$(m_parent folder "${M_B_F}")" top
+p_expect "and in its owner's home listing" "$(m_in_home "${B_AUTH}" "${M_B_F}")" yes
+
+# The trash, on both sides of a move.
+M_TRASHED=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/folders/" '{"name":"move-234-trashed"}')
+[[ -n "${M_TRASHED}" ]] || api_fail "#234: could not create the folder to trash"
+p_expect "owner trashes a folder" "$(p_code "${A_AUTH}" DELETE "${BASE_URL}/v3/files/folders/${M_TRASHED}")" 204
+w_expect "a file cannot be moved into a folder that is in the trash" 401 \
+  "${A_AUTH}" POST "${M_MOVE}" "{\"targetFolder\":\"${M_TRASHED}\",\"files\":{\"${M_SC}\":\"SHORTCUT\"}}"
+w_expect "a folder that is in the trash cannot be moved" 401 \
+  "${A_AUTH}" POST "${M_MOVE}" "{\"targetFolder\":\"${M_BOX}\",\"files\":{\"${M_TRASHED}\":\"FOLDER\"}}"
+p_expect "the shortcut did not go into the trashed folder" "$(m_parent shortcut "${M_SC}")" top
+
+# Requests that are refused before anything is looked up.
+M_ANON_HTTP=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d "{\"targetFolder\":null,\"files\":{\"${M_F}\":\"FOLDER\"}}" "${M_MOVE}")
+p_expect "an anonymous caller cannot move anything" "${M_ANON_HTTP}" 401
+w_expect "a request that names no file is refused" 400 \
+  "${A_AUTH}" POST "${M_MOVE}" '{"targetFolder":null,"files":{}}'
+# An empty string is not null. The JSON reader turns it into a null UUID, which this route would
+# take for the top level and move the folder out of the box.
+w_expect "an empty targetFolder is refused, not read as the top level" 400 \
+  "${A_AUTH}" POST "${M_MOVE}" "{\"targetFolder\":\"\",\"files\":{\"${M_F}\":\"FOLDER\"}}"
+w_expect "so is one that holds only spaces" 400 \
+  "${A_AUTH}" POST "${M_MOVE}" "{\"targetFolder\":\"  \",\"files\":{\"${M_F}\":\"FOLDER\"}}"
+p_expect "the folder is still where the last accepted request put it" "$(m_parent folder "${M_F}")" "${M_BOX}"
+
+# Every accepted move queued a re-index; let those finish before the server is restarted below.
+wait_for_task_queue_drain "the #234 moves"
+
 fi
 
 # ── STEP: AUTHENTICATED_USER_ONLY blocks anonymous POST /v2/user ─────────────

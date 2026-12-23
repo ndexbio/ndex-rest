@@ -487,6 +487,64 @@ public class PostgresFolderDAO extends NdexDBDAO implements FolderDAO {
 	}
 	
 	@Override
+	public VisibilityType moveItem(UUID itemId, FileType type, UUID ownerId, UUID targetFolder) throws SQLException {
+	    // The table name is chosen here from the enum. Nothing from the request reaches the statement
+	    // except as a parameter.
+	    final String table;
+	    final boolean stampsModificationTime;
+	    switch (type) {
+	        case FOLDER:
+	            table = "folder";
+	            stampsModificationTime = true;
+	            break;
+	        case SHORTCUT:
+	            table = "shortcut";
+	            stampsModificationTime = true;
+	            break;
+	        case NETWORK:
+	            // As NetworkDAO.setNetworkFolder: moving a network does not change its modification time.
+	            table = "network";
+	            stampsModificationTime = false;
+	            break;
+	        default:
+	            throw new IllegalArgumentException("Cannot move a file of type " + type);
+	    }
+
+	    // Ownership and "not in the trash" are conditions of the update itself, so there is no moment
+	    // between a check and the write in which the item can change hands or be trashed.
+	    String sql = "UPDATE " + table + " SET parent = ?"
+	            + (stampsModificationTime ? ", modification_time = ?" : "")
+	            + " WHERE \"UUID\" = ? AND owneruuid = ? AND is_deleted = false RETURNING visibility";
+	    try (PreparedStatement pst = db.prepareStatement(sql)) {
+	        int idx = 1;
+	        if (targetFolder == null) {
+	            // Unlike updateFolder, a null parent is written: it is the top level.
+	            pst.setNull(idx++, java.sql.Types.OTHER);
+	        } else {
+	            pst.setObject(idx++, targetFolder);
+	        }
+	        if (stampsModificationTime) {
+	            pst.setTimestamp(idx++, new Timestamp(System.currentTimeMillis()));
+	        }
+	        pst.setObject(idx++, itemId);
+	        pst.setObject(idx++, ownerId);
+	        try (ResultSet rs = pst.executeQuery()) {
+	            if (!rs.next()) {
+	                return null;
+	            }
+	            String visibility = rs.getString(1);
+	            if (visibility == null) {
+	                // Null is this method's answer for "not moved", so a row without a visibility must
+	                // not be returned as one. The column is NOT NULL for folders and shortcuts; a
+	                // network without one already fails NetworkDAO.getNetworkVisibility.
+	                throw new SQLException("The " + table + " " + itemId + " has no visibility.");
+	            }
+	            return VisibilityType.valueOf(visibility);
+	        }
+	    }
+	}
+
+	@Override
 	public FileCount getFolderChildCounts(UUID folderId) throws SQLException {
 	    FileCount fc = new FileCount();
 
