@@ -1032,6 +1032,18 @@ m_in_home() { # auth uuid... -> yes if the caller's home listing shows every one
   done
   echo yes
 }
+m_sorts_before() { # uuid uuid -> true if the first sorts before the second in java.util.UUID.compareTo
+  # The route writes the files of a request in that order. It compares each half of a UUID as a
+  # signed 64-bit number, and so does shell arithmetic: a half whose top bit is set is negative in
+  # both, and sorts first.
+  local a="${1//-/}" b="${2//-/}"
+  local a_hi=$(( 16#${a:0:16} )) b_hi=$(( 16#${b:0:16} ))
+  local a_lo=$(( 16#${a:16:16} )) b_lo=$(( 16#${b:16:16} ))
+  if (( a_hi != b_hi )); then
+    if (( a_hi < b_hi )); then return 0; else return 1; fi
+  fi
+  if (( a_lo < b_lo )); then return 0; else return 1; fi
+}
 
 M_BOX=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/folders/" '{"name":"move-234-box"}')
 M_F=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/folders/" "{\"name\":\"move-234-folder\",\"parent\":\"${M_BOX}\"}")
@@ -1074,11 +1086,31 @@ w_expect "a folder cannot be moved into itself" 400 \
 p_expect "the refused moves left the folder where it was" "$(m_parent folder "${M_F}")" "${M_BOX}"
 
 # All or nothing. The shortcut is the caller's and could move; the other folder is not theirs.
-M_NOT_MINE=$(w_make "${D_AUTH}" "${BASE_URL}/v3/files/folders/" '{"name":"move-234-not-mine"}')
-[[ -n "${M_NOT_MINE}" ]] || api_fail "#234: could not create another user's folder"
+#
+# The shortcut has to be written before the folder is refused. The route takes the files in the
+# order of their UUIDs, whatever the order in the body. If the folder came first, the request would
+# be refused with nothing written, and this would pass on a server that does not take a write back.
+# So the two are made one after the other, and their order is checked before the request is sent.
+# A later UUID usually sorts later, because these are time-based. Once in about seven minutes the
+# field they are sorted on passes its top bit and the order turns over; a pair made across that
+# moment is made again.
+M_OWN=""
+M_NOT_MINE=""
+for M_TRY in 1 2; do
+  M_OWN=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/shortcuts/" \
+    "{\"name\":\"move-234-own-${M_TRY}\",\"target\":\"${V3_PUB_UUID}\",\"targetType\":\"NETWORK\"}")
+  M_NOT_MINE=$(w_make "${D_AUTH}" "${BASE_URL}/v3/files/folders/" "{\"name\":\"move-234-not-mine-${M_TRY}\"}")
+  [[ -n "${M_OWN}" && -n "${M_NOT_MINE}" ]] \
+    || api_fail "#234: could not create the caller's shortcut and another user's folder"
+  if m_sorts_before "${M_OWN}" "${M_NOT_MINE}"; then break; fi
+done
+M_ORDER=no
+if m_sorts_before "${M_OWN}" "${M_NOT_MINE}"; then M_ORDER=yes; fi
+p_expect "the caller's shortcut is taken before the other user's folder" "${M_ORDER}" yes
+p_expect "the caller's shortcut starts at the top level" "$(m_parent shortcut "${M_OWN}")" top
 w_expect "a request naming a file the caller does not own is refused" 401 \
-  "${A_AUTH}" POST "${M_MOVE}" "{\"targetFolder\":\"${M_BOX}\",\"files\":{\"${M_SC}\":\"SHORTCUT\",\"${M_NOT_MINE}\":\"FOLDER\"}}"
-p_expect "and moves none of the caller's own files either" "$(m_parent shortcut "${M_SC}")" top
+  "${A_AUTH}" POST "${M_MOVE}" "{\"targetFolder\":\"${M_BOX}\",\"files\":{\"${M_OWN}\":\"SHORTCUT\",\"${M_NOT_MINE}\":\"FOLDER\"}}"
+p_expect "and moves none of the caller's own files either" "$(m_parent shortcut "${M_OWN}")" top
 p_expect "the other user's folder is where it was" "$(m_parent folder "${M_NOT_MINE}")" top
 w_expect "a file given as another type is refused the same way" 401 \
   "${A_AUTH}" POST "${M_MOVE}" "{\"targetFolder\":\"${M_BOX}\",\"files\":{\"${M_SC}\":\"FOLDER\"}}"
