@@ -249,6 +249,115 @@ public class TestSearchServiceV3 {
         _searchService.searchFiles(new SimpleFileQuery(), VisibilityType.UNLISTED, new PagingParameters());
     }
 
+    // ---------- the query endpoints: what a caller cannot guess from the signature ----------
+
+    private static java.lang.reflect.Method queryEndpoint(String name) throws Exception {
+        return SearchServiceV3.class.getMethod(name, String.class, String.class, boolean.class, boolean.class,
+                org.ndexbio.model.object.CXSimplePathQuery.class);
+    }
+
+    private static java.util.Map<String, String> documentedResponses(java.lang.reflect.Method m) {
+        io.swagger.v3.oas.annotations.responses.ApiResponses responses =
+                m.getAnnotation(io.swagger.v3.oas.annotations.responses.ApiResponses.class);
+        Assert.assertNotNull(m.getName() + " must document its responses", responses);
+        java.util.Map<String, String> byCode = new java.util.HashMap<>();
+        for (io.swagger.v3.oas.annotations.responses.ApiResponse r : responses.value()) {
+            byCode.put(r.responseCode(), r.description());
+        }
+        return byCode;
+    }
+
+    /**
+     * Status 200 is sent before the query has run, so a result that failed part-way or was stopped at
+     * the edge limit has it too. A caller who trusts the status shows an incomplete network.
+     */
+    @Test
+    public void theQueryEndpointsSayThatStatus200IsNotASuccess() throws Exception {
+        for (String name : new String[] {"queryNetworkAsCX", "interconnectQuery"}) {
+            java.lang.reflect.Method m = queryEndpoint(name);
+            String desc = m.getAnnotation(io.swagger.v3.oas.annotations.Operation.class).description();
+            Assert.assertTrue(name + " should tell the caller to check the last element: " + desc,
+                    desc.contains("Check the last element of the result"));
+            // In CX2 the failed element is not inside a status list, unlike the one of a success.
+            Assert.assertTrue(name + " should show the failed element of a CX2 result: " + desc,
+                    desc.contains("{\"success\":false,\"error\":\"...\"}"));
+            Assert.assertTrue(name + " should name the error of the edge limit: " + desc,
+                    desc.contains("EdgeLimitExceeded"));
+            Assert.assertTrue("the 200 of " + name + " should say it can be a failed result",
+                    documentedResponses(m).get("200").contains("`success` is false"));
+        }
+    }
+
+    @Test
+    public void theInterconnectEndpointSaysWhatItReturns() throws Exception {
+        String desc = queryEndpoint("interconnectQuery")
+                .getAnnotation(io.swagger.v3.oas.annotations.Operation.class).description();
+        Assert.assertTrue("which nodes an interconnect query adds: " + desc,
+                desc.contains("directly connected to two or more different starting nodes"));
+        Assert.assertTrue("that a larger depth does not reach further: " + desc,
+                desc.contains("above 2 does not reach further"));
+        // The description it had. An interconnect result also has the edges between the nodes it added.
+        Assert.assertFalse("it is not 'all paths' between the query nodes: " + desc,
+                desc.contains("all paths start and end"));
+    }
+
+    @Test
+    public void theQueryEndpointsDescribeTheCoordinatesParameter() throws Exception {
+        for (String name : new String[] {"queryNetworkAsCX", "interconnectQuery"}) {
+            // (0) networkId, (1) accesskey, (2) save, (3) preserveCoordinates, (4) the query
+            io.swagger.v3.oas.annotations.Parameter coordinates = findParameterAnnotation(queryEndpoint(name), 3);
+            Assert.assertNotNull("preserveCoordinates of " + name + " must carry an @Parameter doc", coordinates);
+            Assert.assertTrue(coordinates.description(), coordinates.description().contains("coordinates"));
+            Assert.assertTrue("it should say what the default does: " + coordinates.description(),
+                    coordinates.description().contains("By default they are left out"));
+        }
+    }
+
+    @Test
+    public void theQueryEndpointsDocumentTheResponsesTheyCanReturn() throws Exception {
+        for (String name : new String[] {"queryNetworkAsCX", "interconnectQuery"}) {
+            java.util.Map<String, String> responses = documentedResponses(queryEndpoint(name));
+            for (String code : new String[] {"200", "400", "401", "404", "500", "503"}) {
+                Assert.assertTrue(name + " should document " + code + ", it documents " + responses.keySet(),
+                        responses.containsKey(code));
+            }
+            // An error of the query service arrives as 500, whatever it was there.
+            Assert.assertTrue(responses.get("500").contains("query service"));
+        }
+    }
+
+    /**
+     * interconnectquery refuses to save, and has done so since it was written. Its documentation
+     * promised a 201 all the same.
+     */
+    @Test
+    public void interconnectQueryRefusesToSaveAndSaysSo() throws Exception {
+        try {
+            _searchService.interconnectQuery(UUID.randomUUID().toString(), null, true, false, validPathQuery());
+            Assert.fail("save=true should be refused");
+        } catch (org.ndexbio.model.exceptions.NdexException e) {
+            Assert.assertEquals("Saving CX2 result is not implemented yet.", e.getMessage());
+        }
+
+        java.lang.reflect.Method m = queryEndpoint("interconnectQuery");
+        Assert.assertFalse("a 201 that cannot happen should not be documented",
+                documentedResponses(m).containsKey("201"));
+        io.swagger.v3.oas.annotations.Parameter save = findParameterAnnotation(m, 2);
+        Assert.assertNotNull("the save parameter must say that it is not available", save);
+        Assert.assertTrue(save.description(), save.description().contains("Not available"));
+        Assert.assertTrue("it should quote the message a caller gets: " + save.description(),
+                save.description().contains("Saving CX2 result is not implemented yet."));
+    }
+
+    /** query does not refuse save=true, so its documentation has to be what keeps a caller from it. */
+    @Test
+    public void theQueryEndpointWarnsAgainstSave() throws Exception {
+        io.swagger.v3.oas.annotations.Parameter save = findParameterAnnotation(queryEndpoint("queryNetworkAsCX"), 2);
+        Assert.assertNotNull("the save parameter must carry an @Parameter doc", save);
+        Assert.assertTrue(save.description(), save.description().startsWith("Do not use"));
+        Assert.assertTrue(save.description(), save.description().contains("not implemented"));
+    }
+
     private static io.swagger.v3.oas.annotations.Parameter findParameterAnnotation(
             java.lang.reflect.Method m, int paramIndex) {
         for (java.lang.annotation.Annotation a : m.getParameterAnnotations()[paramIndex]) {
