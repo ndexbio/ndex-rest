@@ -1016,6 +1016,77 @@ w_db_expect "the copied network is in the folder" 1 "SELECT count(*) FROM core.n
 # The copied network is indexed in the background; let that finish before the server is restarted below.
 wait_for_task_queue_drain "the #235 network copies and the folder delete"
 
+# ── an upload that fails before its commit leaves no stored file (#241) ──
+# An upload stores its file under data/<uuid> first and creates the network row afterwards. The file
+# used to be removed only when the folder check refused the upload, which is the last case of 5
+# above. Any other failure rolled the row back and left the file on disk with nothing referring to
+# it.
+#
+# The failure here is a database error, brought about with a constraint the upload's own write
+# violates. NOT VALID applies a constraint to new and changed rows only, and each constraint below
+# is one that no row but the upload's can violate. The queue was drained just above, so no
+# background task is writing to core.network while a constraint is in place.
+u_upload() { # json|multipart file [folder uuid] -> http code
+  local url="${BASE_URL}/v3/networks${3:+?folderId=$3}"
+  if [[ "$1" == multipart ]]; then
+    curl -s -o /dev/null -w '%{http_code}' -X POST -u "${A_AUTH}" -F "CXNetworkStream=@$2;type=application/json" "${url}"
+  else
+    curl -s -o /dev/null -w '%{http_code}' -X POST -u "${A_AUTH}" -H 'Content-Type: application/json' --data-binary "@$2" "${url}"
+  fi
+}
+u_constraints() { psql_ndex "SELECT count(*) FROM pg_constraint WHERE conname LIKE 'it241_%'"; }
+U_FILE="${FIXTURES_DIR}/C. burnetii Network.cx2"
+U_F=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/folders/" '{"name":"upload-241"}')
+[[ -n "${U_F}" ]] || api_fail "#241: could not create the folder to upload into"
+U_NETS_BEFORE=$(psql_ndex "SELECT count(*) FROM core.network")
+U_DIRS_BEFORE=$(w_staged_dirs)
+
+# 1. The row is inserted and its folder cannot be set. Before the entry and its folder were one
+#    transaction (#237) this left the network at the top level with its file. The row is rolled
+#    back now, so the file has to go with it. Once as a JSON body and once as multipart/form-data:
+#    the two store the file in different code and create the entry in the same.
+for U_KIND in json multipart; do
+  psql_ndex "ALTER TABLE core.network ADD CONSTRAINT it241_no_parent CHECK (parent IS DISTINCT FROM '${U_F}') NOT VALID" >/dev/null
+  U_ADDED=$(u_constraints)
+  U_HTTP=$(u_upload "${U_KIND}" "${U_FILE}" "${U_F}")
+  psql_ndex "ALTER TABLE core.network DROP CONSTRAINT it241_no_parent" >/dev/null
+  p_expect "the constraint that keeps a network out of the folder was in place (${U_KIND})" "${U_ADDED}" 1
+  p_expect "and is removed again (${U_KIND})" "$(u_constraints)" 0
+  p_expect "an upload whose folder cannot be set fails (${U_KIND})" "${U_HTTP}" 500
+  w_db_expect "it left no network row behind (${U_KIND})" "${U_NETS_BEFORE}" "SELECT count(*) FROM core.network"
+  U_DIRS_AFTER=$(w_staged_dirs)
+  p_expect "and no stored file (${U_KIND})" "${U_DIRS_AFTER}" "${U_DIRS_BEFORE}"
+done
+
+# 2. The row cannot be inserted at all, in an upload to the top level. The constraint refuses a
+#    network by the size of its file. The body is not a network anyone could have stored: nothing
+#    reads it, because the entry is refused before a loading task is queued.
+U_BODY='[{"CXVersion":"2.0","hasFragments":false}]'
+U_SIZE=${#U_BODY}
+w_db_expect "no network has the file size the next constraint refuses" 0 \
+  "SELECT count(*) FROM core.network WHERE cx2_file_size = ${U_SIZE}"
+psql_ndex "ALTER TABLE core.network ADD CONSTRAINT it241_no_insert CHECK (cx2_file_size <> ${U_SIZE}) NOT VALID" >/dev/null
+U_ADDED=$(u_constraints)
+U_HTTP=$(w_send "${A_AUTH}" POST "${BASE_URL}/v3/networks" "${U_BODY}")
+psql_ndex "ALTER TABLE core.network DROP CONSTRAINT it241_no_insert" >/dev/null
+p_expect "the constraint that keeps the network row from being inserted was in place" "${U_ADDED}" 1
+p_expect "and is removed again" "$(u_constraints)" 0
+p_expect "an upload whose network row cannot be inserted fails" "${U_HTTP}" 500
+w_db_expect "it left no network row behind" "${U_NETS_BEFORE}" "SELECT count(*) FROM core.network"
+U_DIRS_AFTER=$(w_staged_dirs)
+p_expect "and no stored file" "${U_DIRS_AFTER}" "${U_DIRS_BEFORE}"
+
+# 3. The uploads of 1 with nothing in their way. They show that it was the constraint that failed
+#    them, and that the count of stored files does go up when a file stays.
+for U_KIND in json multipart; do
+  U_HTTP=$(u_upload "${U_KIND}" "${U_FILE}" "${U_F}")
+  p_expect "the same upload succeeds once nothing stops it (${U_KIND})" "${U_HTTP}" 201
+done
+w_db_expect "both networks are in the folder" 2 "SELECT count(*) FROM core.network WHERE parent='${U_F}' AND is_deleted=false"
+U_DIRS_AFTER=$(w_staged_dirs)
+p_expect "and each kept its stored file" "${U_DIRS_AFTER}" "$(( U_DIRS_BEFORE + 2 ))"
+wait_for_task_queue_drain "the #241 uploads"
+
 # ── moving files of any type in one request, and back to the top level (#234) ──
 # Since 3.0.8 a PUT on a folder or a shortcut leaves it where it is when parent is left out or null,
 # so that a rename does not move it. That had also been the only way to ask for the top level, and

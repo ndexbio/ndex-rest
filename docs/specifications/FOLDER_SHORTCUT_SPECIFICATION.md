@@ -173,6 +173,33 @@ or take items out of it, which this rule does not cover, and still require the o
 transaction, after locking the Folder. They used to be two commits, so a failure between them left
 the Network in the caller's Home folder. A refused upload leaves no Network and no stored file.
 
+The file is stored before that transaction starts, so the transaction owns its removal. Whenever it
+fails before its commit, for a refusal or for any other reason (no database connection, a lock that
+cannot be taken, a statement that fails), the Network is rolled back and the stored file is removed
+with it. The file used to be removed only on a refusal, and every other failure left it on disk
+with no Network referring to it ([#241](https://github.com/ndexbio/ndex-rest/issues/241)). If the
+commit itself fails the file is kept: it is then not known whether the Network was written, and a
+file nothing refers to is recoverable where a Network with no file is not. Copying a Network
+follows the same rule for the files it copies. This holds with or without `folderId`, and for an
+upload through the MCP upload URL.
+
+The removal belongs to the transaction that creates the Network, so it does not reach a file left
+for another reason. Three such cases were confirmed on a running server and are not covered here:
+an upload cut off while its file is being stored leaves the part that arrived
+([#286](https://github.com/ndexbio/ndex-rest/issues/286)); the v2 upload (`POST /v2/network`) does
+not remove its file when the Network cannot be created
+([#284](https://github.com/ndexbio/ndex-rest/issues/284)); and an update of an existing Network
+(`PUT /v3/networks/{networkid}`) that fails leaves the file it stored for the update, with the
+Network itself unchanged ([#285](https://github.com/ndexbio/ndex-rest/issues/285)).
+
+A failure after the commit is a different case, and the file is rightly kept then, because the
+Network exists. The task that loads the Network is stored after the commit, in a transaction of its
+own. If it cannot be stored the upload answers `500` and the Network stays locked, with nothing
+queued to load it ([#287](https://github.com/ndexbio/ndex-rest/issues/287)). An update of an
+existing Network stores its loading task the same way, and the same failure there leaves that
+Network locked with its previous content removed
+([#288](https://github.com/ndexbio/ndex-rest/issues/288)).
+
 **Transferring a network.** `POST /v3/files/sharing/transfer` moves the Network to the new owner's
 Home folder and leaves the old owner a Shortcut to it. The Shortcut is a new item. It is created in
 the Folder the Network was in if the old owner can write to that Folder, and in the old owner's

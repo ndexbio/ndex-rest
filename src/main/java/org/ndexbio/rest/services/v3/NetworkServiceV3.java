@@ -447,10 +447,6 @@ public class NetworkServiceV3  extends NdexService {
 
 	   	}
 	   
-	   public Response processRawCX2Network(VisibilityType visibility, Set<String> extraIndexOnNodes, UUID uuid) throws JsonProcessingException, ObjectNotFoundException, SQLException, NdexException, IOException, URISyntaxException, Exception {
-		   return processRawCX2Network(visibility, extraIndexOnNodes, uuid, null);
-	   }
-
 	   /**
 	    * Rejects placement into a folder the caller may not write to.
 	    *
@@ -491,6 +487,24 @@ public class NetworkServiceV3  extends NdexService {
 	    * <p>The entry and its folder used to be two commits, so a network could be left at the top
 	    * level of the account when the second failed.</p>
 	    *
+	    * <p>The stored upload is removed whenever this method fails before its commit, whatever the
+	    * reason: the folder check, the connection, or any statement. The transaction is rolled back
+	    * then, so no network would refer to the file. It used to be removed only when the folder
+	    * check answered no, and every other failure left it on disk (issue #241). If the commit
+	    * itself fails the file is kept, because it is then not known whether the row was written.
+	    * Copying a network follows the same rule
+	    * ({@code NetworkFileTypeHandler.createNetworkEntryAndFiles}).</p>
+	    *
+	    * <p>Because a failure here deletes {@code data/<uuid>}, this method and
+	    * {@link #processRawCX2Network} must only ever be given the UUID that
+	    * {@code storeRawNetworkFromStream} or {@code storeRawNetworkFromMultipart} returned to the
+	    * same request. Those create the directory and fail if it exists, so it holds this upload
+	    * and nothing else. With the UUID of an existing network the insert fails on the duplicate
+	    * key and the cleanup would delete that network's files. Both methods are private for that
+	    * reason. A public {@code processRawCX2Network(visibility, extraIndexOnNodes, uuid)} that
+	    * took the UUID from its caller was removed with this change; nothing called it.</p>
+	    *
+	    * @param uuid the UUID the upload was stored under by this request; see above
 	    * @param folderId the folder to create the network in, or null for the top level
 	    * @throws UnauthorizedOperationException if the folder can no longer be written to. Nothing is
 	    *         created and the stored upload is removed.
@@ -498,19 +512,44 @@ public class NetworkServiceV3  extends NdexService {
 	   private NdexObjectUpdateStatus createNetworkEntryInFolder(UUID uuid, long fileSize, UUID folderId)
 			   throws Exception {
 		   User user = getLoggedInUser();
-		   try (NetworkDAO dao = Configuration.getInstance().getDAOFactory().getNetworkDAO()) {
-			   if (!dao.lockFolderIfWritable(folderId, user.getExternalId())) {
-				   FileUtils.deleteQuietly(new File(Configuration.getInstance().getNdexRoot() + "/data/" + uuid));
-				   throw FolderWriteGuard.denied();
+
+		   NetworkDAO opened;
+		   try {
+			   opened = Configuration.getInstance().getDAOFactory().getNetworkDAO();
+		   } catch (Exception e) {
+			   // No connection, so no network row will ever refer to the stored upload.
+			   discardStoredUpload(uuid);
+			   throw e;
+		   }
+
+		   try (NetworkDAO dao = opened) {
+			   NdexObjectUpdateStatus status;
+			   try {
+				   if (!dao.lockFolderIfWritable(folderId, user.getExternalId())) {
+					   throw FolderWriteGuard.denied();
+				   }
+				   status = dao.CreateEmptyNetworkEntry(uuid, user.getExternalId(),
+						   user.getUserName(), fileSize, null, CX2NetworkLoader.cx2Format);
+				   if (folderId != null) {
+					   dao.setNetworkFolder(uuid, folderId);
+				   }
+			   } catch (Exception e) {
+				   // Nothing is committed yet: the network row goes when this transaction is rolled
+				   // back, so the stored upload would belong to no network.
+				   discardStoredUpload(uuid);
+				   throw e;
 			   }
-			   NdexObjectUpdateStatus status = dao.CreateEmptyNetworkEntry(uuid, user.getExternalId(),
-					   user.getUserName(), fileSize, null, CX2NetworkLoader.cx2Format);
-			   if (folderId != null) {
-				   dao.setNetworkFolder(uuid, folderId);
-			   }
+			   // Outside the cleanup above on purpose. If the commit itself fails it is not known
+			   // whether the row was written, and a file nothing refers to is recoverable where a
+			   // network with no file is not.
 			   dao.commit();
 			   return status;
 		   }
+	   }
+
+	   /** Removes the data directory of an upload whose network entry will not be committed. */
+	   private static void discardStoredUpload(UUID uuid) {
+		   FileUtils.deleteQuietly(new File(Configuration.getInstance().getNdexRoot() + "/data/" + uuid));
 	   }
 
 	   private Response processRawCX2Network(VisibilityType visibility, Set<String> extraIndexOnNodes, UUID uuid, UUID folderId)
