@@ -137,6 +137,20 @@ its items in one defined order.** `start` is a zero-based row offset and `size` 
   - The response is still a bare array with no total.
   - Both types are now read by one statement instead of one per type, so a page is cut from a single
   consistent view of what is shared.
+- **A network can no longer be transferred to its own owner.** `POST /v3/files/sharing/transfer`
+answers `400` and changes nothing when `newOwner` is the caller. Only the owner of a network can
+transfer it, so such a request asks for a transfer to the network's current owner, which has nothing
+to do. [#281](https://github.com/ndexbio/ndex-rest/issues/281)
+  - **Behavior change: such a request used to answer `204`.** The owner stayed the same, but the rest
+  of the transfer still ran: the network was moved to the top level of the caller's account, and a
+  shortcut to it was left in the folder it had been in. To move a network to the top level, use
+  `POST /v3/batch/files/move`.
+  - **It is refused, not accepted as a request with nothing to do.** Naming yourself as the new
+  owner is a mistake the client should be told about. Answering `204` would also mean checking that
+  the caller owns each network first, or reporting success for networks they do not own.
+  - `newOwner` is checked once, before any network is looked at, so a request that lists at least
+  one network answers `400` whichever networks they are. A request that lists none is refused first,
+  and still answers `500`.
 - **Operators:** `schema_update_3.0.5_to_3.1.0.sql` adds a `trashed_at` column to `core.folder`,
 `core.network` and `core.shortcut`, with indexes and check constraints, and fills `trashed_at` for
 what is already in the trash. No existing column is changed.

@@ -1166,6 +1166,31 @@ p_expect "the folder is still where the last accepted request put it" "$(m_paren
 # Every accepted move queued a re-index; let those finish before the server is restarted below.
 wait_for_task_queue_drain "the #234 moves"
 
+# ── a network cannot be transferred to its own owner (#281) ──
+# Only the owner can transfer a network, so a request that names the caller as newOwner asks for a
+# transfer to the network's current owner. It used to answer 204 and still run the rest of the
+# transfer: the network went to the top level of the caller's account and a shortcut to it was left
+# in the folder. It is refused now, before any network is read.
+TS_F=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/folders/" '{"name":"transfer-to-self-281"}')
+[[ -n "${TS_F}" ]] || api_fail "#281: could not create the folder"
+TS_NET=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/copy" "{\"fileId\":\"${V3_PUB_UUID}\",\"type\":\"NETWORK\",\"targetId\":\"${TS_F}\"}")
+[[ -n "${TS_NET}" ]] || api_fail "#281: could not copy the network to transfer"
+# The copy queued an index; nothing below queues one, and the server is restarted further down.
+wait_for_task_queue_drain "the #281 network"
+ts_untouched() { # label -> owner | folder | shortcuts to the network | permission rows on it
+  w_db_expect "$1" "${P_UID1}|${TS_F}|0|0" \
+    "SELECT owneruuid || '|' || COALESCE(parent::text,'top') || '|' || (SELECT count(*) FROM core.shortcut WHERE target='${TS_NET}') || '|' || (SELECT count(*) FROM core.user_network_membership WHERE network_id='${TS_NET}') FROM core.network WHERE \\\"UUID\\\"='${TS_NET}'"
+}
+ts_untouched "before the request the network is its owner's, in the folder, with no shortcut to it"
+w_expect "the owner transfers the network to themselves" 400 \
+  "${A_AUTH}" POST "${BASE_URL}/v3/files/sharing/transfer" "{\"networks\":[\"${TS_NET}\"],\"newOwner\":\"${P_UID1}\"}"
+ts_untouched "the refused transfer moved nothing and wrote no shortcut"
+# newOwner is checked before the networks are, so another user who names themselves gets the same
+# answer for a network that is not theirs, and not the 401 a transfer to a third user would get.
+w_expect "another user names themselves as the new owner of a network that is not theirs" 400 \
+  "${B_AUTH}" POST "${BASE_URL}/v3/files/sharing/transfer" "{\"networks\":[\"${TS_NET}\"],\"newOwner\":\"${P_UID2}\"}"
+ts_untouched "that request changed nothing either"
+
 fi
 
 # ── STEP: AUTHENTICATED_USER_ONLY blocks anonymous POST /v2/user ─────────────

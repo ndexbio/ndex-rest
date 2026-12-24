@@ -601,7 +601,18 @@ public class FileServiceV3 extends NdexService {
     @Operation(
             summary = "Transfer network ownership",
             description = """
-                          Transfers ownership of one or more networks to another user.
+                          Transfers ownership of one or more networks to another user. Only the owner of a
+                          network can transfer it.
+
+                          Request body:
+                          - networks: UUIDs of the networks to transfer.
+                          - newOwner: UUID of the user who becomes their owner. **It must be another user.** A
+                            request that names the caller is refused with 400 and changes nothing. The caller
+                            already owns every network they could transfer, so such a request asks for a
+                            transfer to the network's current owner, which has nothing to do. It is refused
+                            before any network is looked at, so a request that lists at least one network
+                            answers 400 whichever networks they are. A request that lists none is refused
+                            first, and still answers 500.
                           
                           Database Tables:
                           - network: Updates owneruuid and owner
@@ -612,6 +623,7 @@ public class FileServiceV3 extends NdexService {
                           
                           Response:
                           - 204 No Content: Success
+                          - 400 Bad Request: newOwner is the caller
                           - 401 Unauthorized: Not authenticated, Insufficient permissions
                           - 500 Internal Server Error: No networks specified for transfer, Missing new owner UUID in request
                           """
@@ -630,6 +642,19 @@ public class FileServiceV3 extends NdexService {
 	    if (request.getNewOwner() == null) {
 	        throw new NdexException("Missing new owner UUID in request.");
 	    }
+
+		// A transfer to the network's own owner has nothing to do, and is refused, not answered 204.
+		// Only the owner can transfer a network, so the caller is that owner for every network this
+		// request could move, and newOwner is one value for the whole request: this one comparison
+		// covers all of them, before any network is read. Without it the loop below still ran its
+		// other steps for such a request, moving the network to the top level and leaving a shortcut
+		// to it where it had been (#281). It is a refusal because naming yourself is a mistake the
+		// client should hear about, and because a silent no-op would have to check the ownership of
+		// each network first, or answer 204 for networks the caller does not own.
+		if (request.getNewOwner().equals(currentUserId)) {
+			throw new BadRequestException(
+					"You cannot transfer a network to yourself: newOwner must be another user.");
+		}
 
 		try (NetworkDAO networkDao = Configuration.getInstance().getDAOFactory().getNetworkDAO();
 			 ShortcutDAO shortcutDao = Configuration.getInstance().getDAOFactory().getShortcutDAO();
