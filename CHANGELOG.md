@@ -348,6 +348,26 @@ from the trash, and the shortcut an ownership transfer leaves behind.
   description states a limit for it".
   - What search does is unchanged. Whether it should refuse a non-positive `size` is part of #266.
   Found in review of [#167](https://github.com/ndexbio/ndex-rest/issues/167).
+- **A network upload that fails with a database error no longer leaves its file on disk.**
+  `POST /v3/networks` and the MCP upload URL store the uploaded file first and create the network
+  afterwards. If the network could not be created (no database connection, the folder could not be
+  locked, the network or its folder could not be written), the network was rolled back and the file
+  stayed, with nothing referring to it. It was removed only when the folder named by `folderId`
+  refused the upload. It is now removed whenever the upload fails before its commit.
+  [#241](https://github.com/ndexbio/ndex-rest/issues/241)
+  - **If the commit itself fails, the file is kept.** The server cannot tell then whether the
+  network was written, and a file nothing refers to is recoverable where a network with no file is
+  not. Copying a network already followed this rule.
+  - Nothing a client sees changes. Such an upload answered `500` before and still does. The files
+  left behind did not count toward the uploader's storage usage, which is kept by the network rows;
+  they took up disk space on the server.
+  - **Operators:** files left by failures before this release are not removed by the upgrade.
+  - Not covered, each still leaves a file behind: an upload that is cut off while its file is being
+  stored ([#286](https://github.com/ndexbio/ndex-rest/issues/286)), the v2 upload
+  (`POST /v2/network`) when the network cannot be created
+  ([#284](https://github.com/ndexbio/ndex-rest/issues/284)), and an update of an existing network
+  (`PUT /v3/networks/{networkid}`) that fails before the network's files are replaced
+  ([#285](https://github.com/ndexbio/ndex-rest/issues/285)).
 
 ## [3.0.9] - 2026-10-30
 
