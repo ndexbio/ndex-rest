@@ -189,8 +189,18 @@ an upload cut off while its file is being stored leaves the part that arrived
 ([#286](https://github.com/ndexbio/ndex-rest/issues/286)); the v2 upload (`POST /v2/network`) does
 not remove its file when the Network cannot be created
 ([#284](https://github.com/ndexbio/ndex-rest/issues/284)); and an update of an existing Network
-(`PUT /v3/networks/{networkid}`) that fails leaves the file it stored for the update, with the
-Network itself unchanged ([#285](https://github.com/ndexbio/ndex-rest/issues/285)).
+(`PUT /v3/networks/{networkid}`) whose database write fails before the Network's files are touched
+leaves the file it stored for the update. The Network is unchanged in that case
+([#285](https://github.com/ndexbio/ndex-rest/issues/285)).
+
+An update that fails later than that is not left unchanged. The update deletes the Network's own
+directory and moves the new file into its place before it commits. If the commit then fails, the
+changes to the row are rolled back and the Network is unlocked, but the old files are not brought
+back: the row describes the old content while the directory holds the new file, which nothing has
+validated or loaded. The summary then shows the old Network, `GET /v3/networks/{networkid}`
+returns the new file, and reading an aspect fails. Sending the update again repairs it. This was
+confirmed on a running server for a failed commit; a failure of the delete or of the move was read
+from the code only ([#290](https://github.com/ndexbio/ndex-rest/issues/290)).
 
 A failure after the commit is a different case, and the file is rightly kept then, because the
 Network exists. The task that loads the Network is stored after the commit, in a transaction of its

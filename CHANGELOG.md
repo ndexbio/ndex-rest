@@ -366,7 +366,7 @@ from the trash, and the shortcut an ownership transfer leaves behind.
   stored ([#286](https://github.com/ndexbio/ndex-rest/issues/286)), the v2 upload
   (`POST /v2/network`) when the network cannot be created
   ([#284](https://github.com/ndexbio/ndex-rest/issues/284)), and an update of an existing network
-  (`PUT /v3/networks/{networkid}`) that fails
+  (`PUT /v3/networks/{networkid}`) that fails before the network's files are replaced
   ([#285](https://github.com/ndexbio/ndex-rest/issues/285)).
 
 ## [3.0.9] - 2026-10-30
