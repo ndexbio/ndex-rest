@@ -1,5 +1,6 @@
 package org.ndexbio.rest.filters;
 
+import io.swagger.v3.core.converter.ModelConverters;
 import io.swagger.v3.core.model.ApiDescription;
 import io.swagger.v3.oas.models.Components;
 import io.swagger.v3.oas.models.OpenAPI;
@@ -16,6 +17,7 @@ import org.easymock.EasyMockSupport;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.ndexbio.model.object.CXSimplePathQuery;
 import org.ndexbio.rest.Configuration;
 
 import java.time.Year;
@@ -177,6 +179,70 @@ class TestSwaggerFilter extends EasyMockSupport {
 
         Map<String, Schema> props = openAPI.getComponents().getSchemas().get("SimpleQuery").getProperties();
         assertHasDescription(props.get("searchString"), "*:*");
+    }
+
+    /**
+     * The body of the query and interconnectquery endpoints. The schema is the one swagger-core
+     * makes from the class, not one built by hand, so a field that is renamed or added in
+     * ndex-object-model shows up here as a field without a description.
+     */
+    @Test
+    @SuppressWarnings("rawtypes")
+    void testDescribeRequestSchemas_describesEveryFieldOfAPathQuery() {
+        Map<String, Schema> schemas = ModelConverters.getInstance().readAll(CXSimplePathQuery.class);
+        Components components = new Components();
+        components.setSchemas(schemas);
+        openAPI.setComponents(components);
+
+        SwaggerFilter.describeRequestSchemas(openAPI);
+
+        Schema pathQuery = openAPI.getComponents().getSchemas().get("CXSimplePathQuery");
+        assertNotNull(pathQuery, "swagger-core should make a CXSimplePathQuery schema, it made " + schemas.keySet());
+        Map<String, Schema> props = pathQuery.getProperties();
+        assertNotNull(props, "CXSimplePathQuery should have its properties on itself");
+        for (Map.Entry<String, Schema> property : props.entrySet()) {
+            String description = property.getValue().getDescription();
+            assertTrue(description != null && !description.isBlank(),
+                    "every field of the query needs a description, and " + property.getKey() + " has none");
+        }
+
+        // What a caller gets wrong without being told.
+        assertHasDescription(props.get("nodeIds"), "`searchString` is not used");
+        assertHasDescription(props.get("searchString"), "when `nodeIds` is not given");
+        assertHasDescription(props.get("searchDepth"), "above 2 makes no difference");
+        assertHasDescription(props.get("searchDepth"), "below 1");
+        assertHasDescription(props.get("edgeLimit"), "no limit");
+        assertHasDescription(props.get("errorWhenLimitIsOver"), "does not tell the two apart");
+        // With save=true the status is 201, so "200 either way" would be wrong.
+        assertHasDescription(props.get("errorWhenLimitIsOver"), "201 when `save` is true");
+        assertHasDescription(props.get("directOnly"), "`interconnectquery` does not use it");
+        assertHasDescription(props.get("aspects"), "Not used");
+    }
+
+    /**
+     * The file search and the path query both have a searchString, and they mean different things:
+     * one matches the metadata of files, the other the nodes of one network.
+     */
+    @Test
+    @SuppressWarnings("rawtypes")
+    void testDescribeRequestSchemas_keepsTheTwoSearchStringsApart() {
+        Map<String, Schema> schemas = new java.util.LinkedHashMap<>(
+                ModelConverters.getInstance().readAll(CXSimplePathQuery.class));
+        ObjectSchema fileQuery = new ObjectSchema();
+        fileQuery.addProperty("searchString", new StringSchema());
+        schemas.put("SimpleFileQuery", fileQuery);
+        Components components = new Components();
+        components.setSchemas(schemas);
+        openAPI.setComponents(components);
+
+        SwaggerFilter.describeRequestSchemas(openAPI);
+
+        Map<String, Schema> all = openAPI.getComponents().getSchemas();
+        String ofFiles = ((Schema<?>) all.get("SimpleFileQuery").getProperties().get("searchString")).getDescription();
+        String ofNodes = ((Schema<?>) all.get("CXSimplePathQuery").getProperties().get("searchString")).getDescription();
+        assertTrue(ofFiles.contains("*:*"), ofFiles);
+        assertTrue(ofNodes.contains("node index"), ofNodes);
+        assertFalse(ofNodes.contains("owner"), "the search string of a query is not matched against owners: " + ofNodes);
     }
 
     @Test

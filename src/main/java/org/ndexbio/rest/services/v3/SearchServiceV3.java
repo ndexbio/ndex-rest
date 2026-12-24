@@ -75,6 +75,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonMappingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
+import org.ndexbio.rest.services.QueryEndpointDoc;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import io.swagger.v3.oas.annotations.responses.ApiResponses;
@@ -174,16 +175,25 @@ public class SearchServiceV3 extends NdexService  {
 	@PermitAll
 	@POST
 	@Path("/networks/{networkId}/query")
-	@Produces("application/json")
-	@Operation(summary = "Query Network (CX2)", description = "Returns a CX2 'neighborhood' subnetwork of the network specified by networkId. The nodes the query started from are flagged with the node attribute `querynode`; if the network already has a `querynode` attribute, it is renamed to `querynode(N)`, where N is the first unused number. If the network is not public, an optional `accesskey` grants anonymous read access when it matches an enabled access key on the network itself, on any ancestor folder in its folder hierarchy, or on a folder holding a same-owner shortcut to the network.")
-	@ApiResponse(responseCode = "200", description = "The query result as CX2")
-	@ApiResponse(responseCode = "201", description = "The query result was saved as a new network; the body holds its URL")
-	@ApiResponse(responseCode = "500", description = "Server error")
+	@Operation(summary = "Query Network (CX2)", description = "Runs a neighborhood or adjacent query on the network specified by networkId and returns the result as a CX2 network."
+			+ QueryEndpointDoc.NEIGHBORHOOD + QueryEndpointDoc.START_NODES + QueryEndpointDoc.CHECK_STATUS_CX2
+			+ " The nodes the query started from are flagged with the node attribute `querynode`; if the network already has a `querynode` attribute, it is renamed to `querynode(N)`, where N is the first unused number."
+			+ " If the network is not public, an optional `accesskey` grants anonymous read access when it matches an enabled access key on the network itself, on any ancestor folder in its folder hierarchy, or on a folder holding a same-owner shortcut to the network."
+			+ QueryEndpointDoc.SERVICE)
+	@ApiResponse(responseCode = "200", description = QueryEndpointDoc.OK_CX2)
+	@ApiResponse(responseCode = "201", description = "`save` is true: a network was created for the result, and the body holds its URL. Saving a CX2 result is not implemented, see the `save` parameter")
+	@ApiResponse(responseCode = "400", description = "The network id is not a UUID, or `save` is true and the caller is not signed in")
+	@ApiResponse(responseCode = "401", description = QueryEndpointDoc.UNAUTHORIZED)
+	@ApiResponse(responseCode = "404", description = QueryEndpointDoc.NOT_FOUND)
+	@ApiResponse(responseCode = "500", description = QueryEndpointDoc.SERVER_ERROR)
 	@ApiResponse(responseCode = "503", description = "Search service unavailable; retry later")
+	@Produces("application/json")
 	public Response queryNetworkAsCX(
 			@PathParam("networkId") final String networkIdStr,
 			@QueryParam("accesskey") String accessKey,
+			@Parameter(description = "Do not use. Saving a CX2 result is not implemented (ndexbio/ndex-rest#292). This endpoint does not refuse true, as `interconnectquery` does: it answers 201 and hands its CX2 result to the routine of the v2 endpoints, which reads a result as CX.")
 			@DefaultValue("false") @QueryParam("save") boolean saveAsNetwork,
+			@Parameter(description = QueryEndpointDoc.PRESERVE_COORDINATES)
 			@DefaultValue("false") @QueryParam("preserveCoordinates") boolean preserveNodeCoordinates,			
 			final CXSimplePathQuery queryParameters
 			) throws NdexException, SQLException, URISyntaxException, SolrServerException, IOException   {
@@ -262,16 +272,24 @@ public class SearchServiceV3 extends NdexService  {
 	@PermitAll
 	@POST
 	@Path("/networks/{networkId}/interconnectquery")
-	@Produces("application/json")
-	@Operation(summary = "Interconnect Query (CX2)", description = "Returns a CX2 'neighborhood' subnetwork where all paths start and end at one of the query nodes in the network specified by networkId. The nodes the query started from are flagged with the node attribute `querynode`; if the network already has a `querynode` attribute, it is renamed to `querynode(N)`, where N is the first unused number. If the network is not public, an optional `accesskey` grants anonymous read access when it matches an enabled access key on the network itself, on any ancestor folder in its folder hierarchy, or on a folder holding a same-owner shortcut to the network.")
-	@ApiResponse(responseCode = "200", description = "The query result as CX2")
-	@ApiResponse(responseCode = "201", description = "The query result was saved as a new network; the body holds its URL")
-	@ApiResponse(responseCode = "500", description = "Server error")
+	@Operation(summary = "Interconnect Query (CX2)", description = "Runs a direct or interconnect query on the network specified by networkId and returns the result as a CX2 network."
+			+ QueryEndpointDoc.INTERCONNECT + QueryEndpointDoc.START_NODES + QueryEndpointDoc.CHECK_STATUS_CX2
+			+ " The nodes the query started from are flagged with the node attribute `querynode`; if the network already has a `querynode` attribute, it is renamed to `querynode(N)`, where N is the first unused number."
+			+ " If the network is not public, an optional `accesskey` grants anonymous read access when it matches an enabled access key on the network itself, on any ancestor folder in its folder hierarchy, or on a folder holding a same-owner shortcut to the network."
+			+ QueryEndpointDoc.SERVICE)
+	@ApiResponse(responseCode = "200", description = QueryEndpointDoc.OK_CX2)
+	@ApiResponse(responseCode = "400", description = "The network id is not a UUID")
+	@ApiResponse(responseCode = "401", description = QueryEndpointDoc.UNAUTHORIZED)
+	@ApiResponse(responseCode = "404", description = QueryEndpointDoc.NOT_FOUND)
+	@ApiResponse(responseCode = "500", description = QueryEndpointDoc.SERVER_ERROR + " So is `save` set to true, which this endpoint does not implement.")
 	@ApiResponse(responseCode = "503", description = "Search service unavailable; retry later")
+	@Produces("application/json")
 	public Response interconnectQuery(
 			@PathParam("networkId") final String networkIdStr,
 			@QueryParam("accesskey") String accessKey,
+			@Parameter(description = "Not available on this endpoint (ndexbio/ndex-rest#292). true is refused with status 500 and the message `Saving CX2 result is not implemented yet.`")
 			@DefaultValue("false") @QueryParam("save") boolean saveAsNetwork,
+			@Parameter(description = QueryEndpointDoc.PRESERVE_COORDINATES)
 			@DefaultValue("false") @QueryParam("preserveCoordinates") boolean preserveNodeCoordinates,
 			final CXSimplePathQuery queryParameters
 			) throws NdexException, SQLException, URISyntaxException, SolrServerException, IOException   {

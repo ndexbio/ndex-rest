@@ -95,6 +95,37 @@ neither; use `GET /v3/users/{userid}/home` and the `/v3/files` endpoints for tho
   description and the MCP manifest now say so. The manifest also states that the v2 functions for
   networks and network sets are deprecated, and the group functions removed, in favour of the v3
   file functions.
+- **The Swagger descriptions of the four query endpoints say what a query returns and how to tell
+that it worked.** `POST /v2/search/network/{networkId}/query` and `.../interconnectquery`, and
+`POST /v3/search/networks/{networkId}/query` and `.../interconnectquery`, called their result a
+"neighborhood" subnetwork and listed four responses. They pass the request to the NDEx Neighborhood
+Query service, and now describe what that service does with it. Documentation only: no request is
+answered differently.
+  - **A query can fail part-way and still answer `200`.** The server builds the result network
+  piece by piece and sends each piece as it is ready, so the status has gone out when the query
+  starts. A result that failed part-way, or that passed `edgeLimit` with `errorWhenLimitIsOver` set,
+  has it as well. A caller has to check the status aspect, the last element, on every result: the
+  result is valid only if it says `success` true. The descriptions say so and show what the last
+  element is in CX and in CX2.
+  - **The interconnect query was described as a subnetwork "where all paths start and end at one of
+  the query nodes", which it is not.** It returns the query nodes and every node directly connected to two or more of them,
+  with every edge between two of the nodes returned, and a `searchDepth` above 2 does not reach
+  further. With `searchDepth` 1 it is the direct query: the query nodes and the edges among them.
+  - **Each field of the request body is described**: `nodeIds`, which comes before `searchString`,
+  `searchDepth`, which this server raises to 1 when it is lower, `edgeLimit`,
+  `errorWhenLimitIsOver`, `directOnly`, which asks `query` for the adjacent query and which
+  `interconnectquery` does not use, and `aspects`, which has no effect.
+  - **`preserveCoordinates` is described** on the v3 endpoints. A CX2 result has no node coordinates
+  without it.
+  - **v3 `interconnectquery` no longer documents a `201`.** It has never saved a result: `save=true`
+  is refused with `Saving CX2 result is not implemented yet.` v3 `query` does not refuse it, and its
+  `save` parameter now says not to use it. Making `save` work on v3 is
+  [#292](https://github.com/ndexbio/ndex-rest/issues/292), and these notes go when it does.
+  - **`400`, `401` and `404` are documented**, and that an error of the query service is answered
+  with `500`, whatever status the service gave it.
+  - The same is in `docs/specifications/SEARCH_SPECIFICATION.md`, in a new section "Queries on a
+  network", which also says how to see whether a server runs a query service that has the fixes this
+  server needs.
 - **The Swagger descriptions of the network set and group endpoints say where the data went.** Every
 legacy network set and group was migrated to a folder with the same UUID, so an id a client stored is
 a valid folder id, and the descriptions now say so and point at the v3 functions that read it

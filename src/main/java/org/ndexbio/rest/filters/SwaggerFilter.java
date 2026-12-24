@@ -148,6 +148,50 @@ public class SwaggerFilter extends AbstractSpecFilter {
         // searchString is inherited from SimpleQuery; swagger-core may keep it on a separate schema
         // rather than flattening it into SimpleFileQuery.
         setPropertyDescription(schemas, "SimpleQuery", "searchString", searchStringDesc);
+
+        describePathQuery(schemas);
+    }
+
+    /**
+     * The request body of the query and interconnectquery endpoints, v2 and v3. The NDEx Neighborhood
+     * Query service runs these queries and gives the fields their meaning, so this text follows its
+     * API reference and has to be kept in step with it:
+     * https://github.com/ndexbio/ndex-neighborhood-query-java/blob/develop/docs/api.md
+     * What the endpoints themselves do is described on them, with the text in
+     * {@link org.ndexbio.rest.services.QueryEndpointDoc}.
+     */
+    @SuppressWarnings("rawtypes")
+    private static void describePathQuery(Map<String, Schema> schemas) {
+        String pathQuery = "CXSimplePathQuery";
+
+        setPropertyDescription(schemas, pathQuery, "nodeIds",
+                "Ids of the nodes to start the query from. When this is given, `searchString` is not "
+                + "used. An empty list starts from no node, and the result is an empty network.");
+        setPropertyDescription(schemas, pathQuery, "searchString",
+                "Search terms for the nodes to start from, used when `nodeIds` is not given. They are "
+                + "looked up in the node index of the network, in the fields `nodeName`, `represents`, "
+                + "`alias` and `text`. A comma outside double quotes counts as a space. If no node "
+                + "matches, the result is an empty network.");
+        setPropertyDescription(schemas, pathQuery, "searchDepth",
+                "Number of steps. In `query` it is how far from the starting nodes the result reaches. "
+                + "In `interconnectquery` it chooses the query: 1 is a direct query and 2 or more an "
+                + "interconnect query, and a number above 2 makes no difference. A value below 1, which "
+                + "includes leaving the field out, is taken as 1.");
+        setPropertyDescription(schemas, pathQuery, "edgeLimit",
+                "Largest number of edges in the result. 0, the default, means no limit. What happens "
+                + "when a query finds more is up to `errorWhenLimitIsOver`.");
+        setPropertyDescription(schemas, pathQuery, "errorWhenLimitIsOver",
+                "What to do when the query finds more edges than `edgeLimit`. false, the default: "
+                + "return the result cut down to the limit, with the network attribute "
+                + "`EdgeLimitExceeded`. true: end the result with a failed status whose error is "
+                + "`EdgeLimitExceeded`. The HTTP status does not tell the two apart: it is the same "
+                + "either way, 200, or 201 when `save` is true.");
+        setPropertyDescription(schemas, pathQuery, "directOnly",
+                "Used by `query` only. true asks for the adjacent query: the same nodes as the "
+                + "neighborhood query, with only the edges that were followed to reach them. "
+                + "`interconnectquery` does not use it.");
+        setPropertyDescription(schemas, pathQuery, "aspects",
+                "Not used. It has no effect on the result.");
     }
 
     /**

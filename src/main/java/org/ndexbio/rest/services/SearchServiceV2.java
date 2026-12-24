@@ -106,6 +106,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.responses.ApiResponse;
 
 @Path("/v2/search")
@@ -295,16 +296,23 @@ public class SearchServiceV2 extends NdexService {
 	@PermitAll
 	@POST
 	@Path("/network/{networkId}/query")
-	@Operation(summary = "Query Network", description = "Returns a CX network that is a 'neighborhood' subnetwork of the network specified by networkid. The nodes the query started from are flagged with the node attribute `querynode`; if the network already has `querynode` attributes with the value true, they are renamed to `_querynode`. If the network is not public, an optional `accesskey` grants anonymous read access when it matches an enabled access key on the network itself, on any ancestor folder in its folder hierarchy, or on a folder holding a same-owner shortcut to the network.")
-	@Produces("application/json")
-
-	@ApiResponse(responseCode = "200", description = "The query result as CX")
+	@Operation(summary = "Query Network", description = "Runs a neighborhood or adjacent query on the network specified by networkid and returns the result as a CX network."
+			+ QueryEndpointDoc.NEIGHBORHOOD + QueryEndpointDoc.START_NODES + QueryEndpointDoc.CHECK_STATUS_CX
+			+ " The nodes the query started from are flagged with the node attribute `querynode`; if the network already has `querynode` attributes with the value true, they are renamed to `_querynode`."
+			+ " If the network is not public, an optional `accesskey` grants anonymous read access when it matches an enabled access key on the network itself, on any ancestor folder in its folder hierarchy, or on a folder holding a same-owner shortcut to the network."
+			+ QueryEndpointDoc.SERVICE)
+	@ApiResponse(responseCode = "200", description = QueryEndpointDoc.OK_CX)
 	@ApiResponse(responseCode = "201", description = "The query result was saved as a new network; the body holds its URL")
-	@ApiResponse(responseCode = "500", description = "Server error")
+	@ApiResponse(responseCode = "400", description = "`save` is true and the caller is not signed in")
+	@ApiResponse(responseCode = "401", description = QueryEndpointDoc.UNAUTHORIZED)
+	@ApiResponse(responseCode = "404", description = QueryEndpointDoc.NOT_FOUND)
+	@ApiResponse(responseCode = "500", description = QueryEndpointDoc.SERVER_ERROR + " A network id that is not a UUID is answered this way as well.")
 	@ApiResponse(responseCode = "503", description = "Search service unavailable; retry later")
+	@Produces("application/json")
 	public Response queryNetworkAsCX(
 			@PathParam("networkId") final String networkIdStr,
 			@QueryParam("accesskey") String accessKey,
+			@Parameter(description = QueryEndpointDoc.SAVE)
 			@DefaultValue("false") @QueryParam("save") boolean saveAsNetwork,
 			final CXSimplePathQuery queryParameters
 			) throws NdexException, SQLException, URISyntaxException, SolrServerException, IOException   {
@@ -486,16 +494,23 @@ public class SearchServiceV2 extends NdexService {
 	@PermitAll
 	@POST
 	@Path("/network/{networkId}/interconnectquery")
-	@Operation(summary = "Interconnect Query", description = "Returns a CX network that is a 'neighborhood' subnetwork where all the paths must start and end at one of the query nodes in the network specified by networkid. The nodes the query started from are flagged with the node attribute `querynode`; if the network already has `querynode` attributes with the value true, they are renamed to `_querynode`. If the network is not public, an optional `accesskey` grants anonymous read access when it matches an enabled access key on the network itself, on any ancestor folder in its folder hierarchy, or on a folder holding a same-owner shortcut to the network.")
-	@Produces("application/json")
-
-	@ApiResponse(responseCode = "200", description = "The query result as CX")
+	@Operation(summary = "Interconnect Query", description = "Runs a direct or interconnect query on the network specified by networkid and returns the result as a CX network."
+			+ QueryEndpointDoc.INTERCONNECT + QueryEndpointDoc.START_NODES + QueryEndpointDoc.CHECK_STATUS_CX
+			+ " The nodes the query started from are flagged with the node attribute `querynode`; if the network already has `querynode` attributes with the value true, they are renamed to `_querynode`."
+			+ " If the network is not public, an optional `accesskey` grants anonymous read access when it matches an enabled access key on the network itself, on any ancestor folder in its folder hierarchy, or on a folder holding a same-owner shortcut to the network."
+			+ QueryEndpointDoc.SERVICE)
+	@ApiResponse(responseCode = "200", description = QueryEndpointDoc.OK_CX)
 	@ApiResponse(responseCode = "201", description = "The query result was saved as a new network; the body holds its URL")
-	@ApiResponse(responseCode = "500", description = "Server error")
+	@ApiResponse(responseCode = "400", description = "`save` is true and the caller is not signed in")
+	@ApiResponse(responseCode = "401", description = QueryEndpointDoc.UNAUTHORIZED)
+	@ApiResponse(responseCode = "404", description = QueryEndpointDoc.NOT_FOUND)
+	@ApiResponse(responseCode = "500", description = QueryEndpointDoc.SERVER_ERROR + " A network id that is not a UUID is answered this way as well.")
 	@ApiResponse(responseCode = "503", description = "Search service unavailable; retry later")
+	@Produces("application/json")
 	public Response interconnectQuery(
 			@PathParam("networkId") final String networkIdStr,
 			@QueryParam("accesskey") String accessKey,
+			@Parameter(description = QueryEndpointDoc.SAVE)
 			@DefaultValue("false") @QueryParam("save") boolean saveAsNetwork,
 			final CXSimplePathQuery queryParameters
 			) throws NdexException, SQLException, URISyntaxException, SolrServerException, IOException   {
