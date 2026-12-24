@@ -40,27 +40,36 @@ public final class QueryEndpointDoc {
 			+ " `searchString` that is looked up in the node index of the network. When `nodeIds` is"
 			+ " given, `searchString` is not used. A `searchDepth` below 1 is taken as 1.";
 
-	/** That a 200 is not a success, for a CX result. */
-	public static final String CHECK_STATUS_CX =
-			" **Status 200 is sent when the query starts, so it does not say that the query worked."
-			+ " Check the last element of the result.** After a query that worked it is"
-			+ " `{\"status\":[{\"error\":\"\",\"success\":true}]}`. A result that ends with"
-			+ " `\"success\":false` is incomplete: the query failed while it ran, or it found more"
-			+ " edges than `edgeLimit` while `errorWhenLimitIsOver` was true, and `error` is then"
-			+ " `EdgeLimitExceeded`. With `errorWhenLimitIsOver` false, which is the default, a result"
-			+ " that passed the limit is cut down to it, ends with success, and has the network"
-			+ " attribute `EdgeLimitExceeded`.";
+	/**
+	 * Why a 200 is not a success. The same for both formats, and the reason a caller has to look at
+	 * the end of every result.
+	 */
+	public static final String FAILS_WITH_200 =
+			" **A query can fail part-way and still answer 200.** The result network is not built"
+			+ " first and sent afterwards: the server builds it piece by piece and sends each piece as"
+			+ " it is ready. So status 200 has gone out when the query starts, and nothing that goes"
+			+ " wrong later can change it.";
 
-	/** That a 200 is not a success, for a CX2 result. */
-	public static final String CHECK_STATUS_CX2 =
-			" **Status 200 is sent when the query starts, so it does not say that the query worked."
-			+ " Check the last element of the result.** After a query that worked it is"
-			+ " `{\"status\":[{\"success\":true}]}`. A result that is incomplete ends with"
-			+ " `{\"success\":false,\"error\":\"...\"}`, which is not inside a `status` list: the"
+	/** What to check in a CX result. */
+	public static final String CHECK_STATUS_CX = FAILS_WITH_200
+			+ " **Check the last element of the result every time: it is valid only if that element is"
+			+ " the status aspect with `success` true,** `{\"status\":[{\"error\":\"\",\"success\":true}]}`."
+			+ " A result that ends with `\"success\":false` is incomplete and must not be used: the"
 			+ " query failed while it ran, or it found more edges than `edgeLimit` while"
 			+ " `errorWhenLimitIsOver` was true, and `error` is then `EdgeLimitExceeded`. With"
 			+ " `errorWhenLimitIsOver` false, which is the default, a result that passed the limit is"
 			+ " cut down to it, ends with success, and has the network attribute `EdgeLimitExceeded`.";
+
+	/** What to check in a CX2 result. */
+	public static final String CHECK_STATUS_CX2 = FAILS_WITH_200
+			+ " **Check the last element of the result every time: it is valid only if that element is"
+			+ " the status aspect with `success` true,** `{\"status\":[{\"success\":true}]}`. A result"
+			+ " that is incomplete does not end with a status aspect. It ends with"
+			+ " `{\"success\":false,\"error\":\"...\"}`, and must not be used: the query failed while"
+			+ " it ran, or it found more edges than `edgeLimit` while `errorWhenLimitIsOver` was true,"
+			+ " and `error` is then `EdgeLimitExceeded`. With `errorWhenLimitIsOver` false, which is"
+			+ " the default, a result that passed the limit is cut down to it, ends with success, and"
+			+ " has the network attribute `EdgeLimitExceeded`.";
 
 	/** Where the full description is. */
 	public static final String SERVICE =
@@ -70,15 +79,19 @@ public final class QueryEndpointDoc {
 
 	/** The 200 response of a CX result. */
 	public static final String OK_CX =
-			"The query result as CX. It is sent while the query runs, so a query that fails part-way,"
-			+ " or that passes the edge limit with `errorWhenLimitIsOver` true, answers 200 as well:"
-			+ " its result ends with a status element whose `success` is false.";
+			"The query started, and the body is its result as CX. This status does not say that the"
+			+ " query worked: the result is built and sent piece by piece, so a query that fails"
+			+ " part-way, or that passes the edge limit with `errorWhenLimitIsOver` true, answers 200"
+			+ " as well. The result is valid only if its last element is the status aspect with"
+			+ " `success` true. In an incomplete result `success` is false.";
 
 	/** The 200 response of a CX2 result. */
 	public static final String OK_CX2 =
-			"The query result as CX2. It is sent while the query runs, so a query that fails"
+			"The query started, and the body is its result as CX2. This status does not say that the"
+			+ " query worked: the result is built and sent piece by piece, so a query that fails"
 			+ " part-way, or that passes the edge limit with `errorWhenLimitIsOver` true, answers 200"
-			+ " as well: its result ends with an element whose `success` is false.";
+			+ " as well. The result is valid only if its last element is the status aspect with"
+			+ " `success` true. In an incomplete result `success` is false.";
 
 	public static final String UNAUTHORIZED =
 			"The caller may not read the network, and no valid `accesskey` was given";

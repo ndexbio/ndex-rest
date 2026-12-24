@@ -193,23 +193,36 @@ a body that leaves the field out, becomes 1. The query service by itself would t
 Node coordinates: a CX2 result has none unless `preserveCoordinates` is `true`. A CX result never
 has any, because the `cartesianLayout` aspect is not part of a query result.
 
-`save` on v3: saving a CX2 result is not implemented, so do not use `save` with the v3 endpoints.
+`save` on v3: saving a CX2 result is not implemented
+([#292](https://github.com/ndexbio/ndex-rest/issues/292)), so do not use `save` with the v3 endpoints.
 `interconnectquery` refuses `save=true` with `500` and the message
 `Saving CX2 result is not implemented yet.` `query` does not refuse it: it answers `201`, and hands
 its CX2 result to the routine of the v2 endpoints, which reads a result as CX.
 
 ### Checking that a query worked
 
-**Status `200` does not mean that the query worked.** It is sent when the query starts, and the
-result is sent while the query runs. Whether the result is complete is in its last element:
+**A query can fail part-way and still answer `200`.** The server does not build the whole result
+network and then send it. It builds the network piece by piece and sends each piece as it is ready,
+which is what lets it return a large result without holding it in memory. The price is that the
+status line has gone out when the query starts, and nothing that goes wrong after that can change
+it.
 
-| Result | Last element after a query that worked | Last element of an incomplete result |
+**So a client has to check the status aspect on every result.** It is the last element of the
+document, and the result is valid only if it is there and says that the query succeeded:
+
+| Result | Last element of a valid result | Last element of an incomplete result |
 |---|---|---|
 | CX | `{"status":[{"error":"","success":true}]}` | `{"status":[{"error":"<message>","success":false}]}` |
 | CX2 | `{"status":[{"success":true}]}` | `{"success":false,"error":"<message>"}` |
 
-The failed element of a CX2 result is not inside a `status` list. An incomplete result is still one
-valid JSON document, with the elements that were written before the query stopped.
+Anything else at the end means the result is incomplete and must not be used. In CX that is a
+status aspect whose `success` is false. In CX2 it is an element with `success` false that is not a
+status aspect at all, so a CX2 client that looks for `status` finds none. A document that just
+stops, because the connection was lost, is incomplete as well.
+
+An incomplete result is still sent in full up to the point where the query stopped. Apart from a
+lost connection it is one valid JSON document, so that a parser does not fail on it. It is not a
+smaller version of the right answer: it holds whatever had been written when the query stopped.
 
 A result is incomplete in two cases.
 

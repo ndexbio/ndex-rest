@@ -191,7 +191,7 @@ public class SearchServiceV3 extends NdexService  {
 	public Response queryNetworkAsCX(
 			@PathParam("networkId") final String networkIdStr,
 			@QueryParam("accesskey") String accessKey,
-			@Parameter(description = "Do not use. Saving a CX2 result is not implemented. This endpoint does not refuse true, as `interconnectquery` does: it answers 201 and hands its CX2 result to the routine of the v2 endpoints, which reads a result as CX.")
+			@Parameter(description = "Do not use. Saving a CX2 result is not implemented (ndexbio/ndex-rest#292). This endpoint does not refuse true, as `interconnectquery` does: it answers 201 and hands its CX2 result to the routine of the v2 endpoints, which reads a result as CX.")
 			@DefaultValue("false") @QueryParam("save") boolean saveAsNetwork,
 			@Parameter(description = QueryEndpointDoc.PRESERVE_COORDINATES)
 			@DefaultValue("false") @QueryParam("preserveCoordinates") boolean preserveNodeCoordinates,			
@@ -287,7 +287,7 @@ public class SearchServiceV3 extends NdexService  {
 	public Response interconnectQuery(
 			@PathParam("networkId") final String networkIdStr,
 			@QueryParam("accesskey") String accessKey,
-			@Parameter(description = "Not available on this endpoint. true is refused with status 500 and the message `Saving CX2 result is not implemented yet.`")
+			@Parameter(description = "Not available on this endpoint (ndexbio/ndex-rest#292). true is refused with status 500 and the message `Saving CX2 result is not implemented yet.`")
 			@DefaultValue("false") @QueryParam("save") boolean saveAsNetwork,
 			@Parameter(description = QueryEndpointDoc.PRESERVE_COORDINATES)
 			@DefaultValue("false") @QueryParam("preserveCoordinates") boolean preserveNodeCoordinates,

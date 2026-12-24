@@ -101,9 +101,12 @@ that it worked.** `POST /v2/search/network/{networkId}/query` and `.../interconn
 "neighborhood" subnetwork and listed four responses. They pass the request to the NDEx Neighborhood
 Query service, and now describe what that service does with it. Documentation only: no request is
 answered differently.
-  - **Status `200` is not a success.** It is sent when the query starts, so a result that failed
-  part-way, or that passed `edgeLimit` with `errorWhenLimitIsOver` set, has it as well. A caller has
-  to check the last element of the result, and the descriptions show what it is in CX and in CX2.
+  - **A query can fail part-way and still answer `200`.** The server builds the result network
+  piece by piece and sends each piece as it is ready, so the status has gone out when the query
+  starts. A result that failed part-way, or that passed `edgeLimit` with `errorWhenLimitIsOver` set,
+  has it as well. A caller has to check the status aspect, the last element, on every result: the
+  result is valid only if it says `success` true. The descriptions say so and show what the last
+  element is in CX and in CX2.
   - **The interconnect query was described as a subnetwork "where all paths start and end at one of
   the query nodes", which it is not.** It returns the query nodes and every node directly connected to two or more of them,
   with every edge between two of the nodes returned, and a `searchDepth` above 2 does not reach
@@ -116,7 +119,8 @@ answered differently.
   without it.
   - **v3 `interconnectquery` no longer documents a `201`.** It has never saved a result: `save=true`
   is refused with `Saving CX2 result is not implemented yet.` v3 `query` does not refuse it, and its
-  `save` parameter now says not to use it.
+  `save` parameter now says not to use it. Making `save` work on v3 is
+  [#292](https://github.com/ndexbio/ndex-rest/issues/292), and these notes go when it does.
   - **`400`, `401` and `404` are documented**, and that an error of the query service is answered
   with `500`, whatever status the service gave it.
   - The same is in `docs/specifications/SEARCH_SPECIFICATION.md`, in a new section "Queries on a

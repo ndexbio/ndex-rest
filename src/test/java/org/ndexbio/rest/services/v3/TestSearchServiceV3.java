@@ -276,8 +276,17 @@ public class TestSearchServiceV3 {
         for (String name : new String[] {"queryNetworkAsCX", "interconnectQuery"}) {
             java.lang.reflect.Method m = queryEndpoint(name);
             String desc = m.getAnnotation(io.swagger.v3.oas.annotations.Operation.class).description();
+            Assert.assertTrue(name + " should say that a query can fail and still answer 200: " + desc,
+                    desc.contains("A query can fail part-way and still answer 200"));
+            Assert.assertTrue(name + " should say why: the result is built and sent piece by piece: " + desc,
+                    desc.contains("builds it piece by piece and sends each piece as it is ready"));
             Assert.assertTrue(name + " should tell the caller to check the last element: " + desc,
-                    desc.contains("Check the last element of the result"));
+                    desc.contains("Check the last element of the result every time"));
+            Assert.assertTrue(name + " should say what makes a result valid: " + desc,
+                    desc.contains("valid only if that element is the status aspect with `success` true"));
+            // A failed CX2 result has no status aspect, so a client that looks for one finds none.
+            Assert.assertTrue(name + " should say that an incomplete CX2 result has no status aspect: " + desc,
+                    desc.contains("does not end with a status aspect"));
             // In CX2 the failed element is not inside a status list, unlike the one of a success.
             Assert.assertTrue(name + " should show the failed element of a CX2 result: " + desc,
                     desc.contains("{\"success\":false,\"error\":\"...\"}"));

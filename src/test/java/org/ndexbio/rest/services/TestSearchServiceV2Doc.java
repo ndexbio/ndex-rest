@@ -52,8 +52,14 @@ public class TestSearchServiceV2Doc {
 	public void bothEndpointsSayThatStatus200IsNotASuccess() throws Exception {
 		for (String name : new String[] { "queryNetworkAsCX", "interconnectQuery" }) {
 			String desc = description(name);
+			Assert.assertTrue(name + " should say that a query can fail and still answer 200: " + desc,
+					desc.contains("A query can fail part-way and still answer 200"));
+			Assert.assertTrue(name + " should say why: the result is built and sent piece by piece: " + desc,
+					desc.contains("builds it piece by piece and sends each piece as it is ready"));
 			Assert.assertTrue(name + " should tell the caller to check the last element: " + desc,
-					desc.contains("Check the last element of the result"));
+					desc.contains("Check the last element of the result every time"));
+			Assert.assertTrue(name + " should say what makes a result valid: " + desc,
+					desc.contains("valid only if that element is the status aspect with `success` true"));
 			Assert.assertTrue(name + " should show what a failed result ends with: " + desc,
 					desc.contains("\"success\":false"));
 			Assert.assertTrue(name + " should name the error of the edge limit: " + desc,
@@ -63,6 +69,8 @@ public class TestSearchServiceV2Doc {
 			Assert.assertNotNull(name + " must document 200", ok);
 			Assert.assertTrue("the 200 of " + name + " should say it can be a failed result: " + ok.description(),
 					ok.description().contains("`success` is false"));
+			Assert.assertTrue("the 200 of " + name + " should say that it is not a success: " + ok.description(),
+					ok.description().contains("This status does not say that the query worked"));
 		}
 	}
 
