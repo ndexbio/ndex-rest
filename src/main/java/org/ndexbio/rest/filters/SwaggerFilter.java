@@ -184,7 +184,8 @@ public class SwaggerFilter extends AbstractSpecFilter {
                 "What to do when the query finds more edges than `edgeLimit`. false, the default: "
                 + "return the result cut down to the limit, with the network attribute "
                 + "`EdgeLimitExceeded`. true: end the result with a failed status whose error is "
-                + "`EdgeLimitExceeded`. The HTTP status is 200 either way.");
+                + "`EdgeLimitExceeded`. The HTTP status does not tell the two apart: it is the same "
+                + "either way, 200, or 201 when `save` is true.");
         setPropertyDescription(schemas, pathQuery, "directOnly",
                 "Used by `query` only. true asks for the adjacent query: the same nodes as the "
                 + "neighborhood query, with only the edges that were followed to reach them. "

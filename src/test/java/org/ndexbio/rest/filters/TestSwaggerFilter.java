@@ -212,7 +212,9 @@ class TestSwaggerFilter extends EasyMockSupport {
         assertHasDescription(props.get("searchDepth"), "above 2 makes no difference");
         assertHasDescription(props.get("searchDepth"), "below 1");
         assertHasDescription(props.get("edgeLimit"), "no limit");
-        assertHasDescription(props.get("errorWhenLimitIsOver"), "200 either way");
+        assertHasDescription(props.get("errorWhenLimitIsOver"), "does not tell the two apart");
+        // With save=true the status is 201, so "200 either way" would be wrong.
+        assertHasDescription(props.get("errorWhenLimitIsOver"), "201 when `save` is true");
         assertHasDescription(props.get("directOnly"), "`interconnectquery` does not use it");
         assertHasDescription(props.get("aspects"), "Not used");
     }
