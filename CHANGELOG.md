@@ -176,7 +176,7 @@ is answered once that transaction is committed; the guarantee covers a failure b
   They used to be stored after the commit, each on its own connection. If one could not be stored,
   the request answered `500` for a transfer that had been committed, the networks stayed marked
   incomplete with nothing queued to complete them, and a retry answered `401`. A task that cannot be
-  stored now rolls the transfer back, and the request can be sent again. The search index itself is
+  stored now rolls the transfer back, so nothing of it is left behind. The search index itself is
   still updated after the commit, by those tasks.
   - **The new owner's account cannot be deleted while a transfer to it is running.** The transfer
   locks the account's row before anything else, and checks there that the account is live. An

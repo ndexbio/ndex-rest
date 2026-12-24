@@ -210,9 +210,9 @@ that user.
 
 **The index tasks.** The search index is outside the transaction, but the record of what is owed to
 it is not. The tasks are stored with the transfer, so a transfer that is committed has its
-re-indexing on record, and a transfer whose tasks cannot be stored is rolled back and can be sent
-again. `204` is answered once the transaction is committed; the index is updated afterwards, by the
-tasks. Before this the tasks were stored after the commit, each on a connection of its own. A
+re-indexing on record, and a transfer whose tasks cannot be stored is rolled back, with nothing of
+it left behind. `204` is answered once the transaction is committed; the index is updated
+afterwards, by the tasks. Before this the tasks were stored after the commit, each on a connection of its own. A
 failure there answered `500` for a transfer that had been committed, left the Networks marked
 incomplete with nothing queued to complete them, skipped the tasks after it, and made a retry answer
 `401`, because the caller no longer owned the Networks.
@@ -294,8 +294,15 @@ Not covered:
   file's id, and skips it. The Networks then stay marked incomplete until they are indexed again.
   This is so for every request that queues a file index task, not only a transfer.
 * A failure after a transfer's commit, such as the database connection failing as it is returned,
-  can still answer with an error for a transfer that was committed. The Network's owner tells which
-  it was.
+  can still answer with an error for a transfer that was committed. Nothing lets a caller establish
+  afterwards which it was. A request carries nothing that identifies it, so the server cannot say
+  whether an earlier request was committed, and cannot tell a request that is sent again from a new
+  transfer. The Network's owner, read afterwards, does not settle it either. If the transfer was
+  committed and the new owner has transferred the Network back since, the caller owns it again, as
+  they would after a rollback; sending the request again then transfers the Network a second time
+  and leaves the caller a second Shortcut. Only an answer that comes from a check of the request
+  (`400`, `401`, `404`) establishes that nothing was transferred. After a `500`, sending the request
+  again is a new transfer, to be sent only if the caller still wants the Networks transferred.
 * Moving a Folder locks its new parent and then the Folder itself. A forced delete that covers both
   locks them in UUID order, so the two can still deadlock; PostgreSQL aborts one of them and nothing
   is left half written.
@@ -742,10 +749,14 @@ In the API, we will add a new **files** endpoint in NDEx to handle folders and s
   Network named more than once is transferred once.
 
   `204` is answered once the request's transaction is committed, and every Network in the request
-  has then been transferred. A request that fails before the commit transfers none, and can be sent
-  again. That is as far as the guarantee goes: an error can still be raised after the commit, and
-  the transfer then stands although the request did not answer `204`. See "Transferring a network"
-  and "Not covered" under [Putting an item into a folder](#putting-an-item-into-a-folder).
+  has then been transferred. `400`, `401` and `404` come from checks made before the commit, and
+  nothing has been transferred. A failure while the transfer is being written is rolled back as
+  well, and answers `500`. That is as far as the guarantee goes: an error can still be raised after
+  the commit, also as `500`, and the transfer then stands. A `500` does not say which of the two it
+  was, and neither does the Network's owner read afterwards, because the new owner may have
+  transferred the Network back. Sending the request again after a `500` is a new transfer. See
+  "Transferring a network" and "Not covered" under
+  [Putting an item into a folder](#putting-an-item-into-a-folder).
 
   `newOwner` must be the id of a live account. An id that is not an account, or an account that has
   been deleted, answers `404`. The account cannot be deleted while a transfer to it is running: a

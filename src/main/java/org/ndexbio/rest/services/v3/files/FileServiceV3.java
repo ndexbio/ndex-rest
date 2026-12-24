@@ -616,7 +616,7 @@ public class FileServiceV3 extends NdexService {
                           one database transaction, together with the tasks that re-index the networks and the new
                           shortcuts. If a network cannot be transferred, a write fails or a task cannot be stored,
                           the transaction is rolled back: no network is transferred, no shortcut is created and
-                          nothing is queued for indexing. The same request can then be sent again.
+                          nothing is queued for indexing.
 
                           204 is answered once that transaction is committed. The search index is updated
                           afterwards, by the stored tasks, so a search can show a network under its old owner for a
@@ -651,8 +651,12 @@ public class FileServiceV3 extends NdexService {
                           - 404 Not Found: newOwner is not the id of an account, or the account has been deleted.
                             Nothing was transferred.
                           - 500 Internal Server Error: No networks specified for transfer, Missing new owner UUID in
-                            request, or a failure while the transfer was being written. A failure before the commit
-                            leaves nothing transferred.
+                            request, or a failure while the transfer was being written or just after it was
+                            committed. A failure before the commit leaves nothing transferred, and one after it
+                            leaves the transfer in place. The status does not say which it was. The network's owner
+                            read afterwards does not either: the new owner may have transferred the network back.
+                            A request sent again after a 500 is a new transfer, so send it only if the transfer is
+                            still wanted.
                           """
     )
 	public void transferNetworksOwnership(TransferOwnershipRequest request) throws Exception {
