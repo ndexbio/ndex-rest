@@ -488,7 +488,9 @@ public class UserServiceV2 extends NdexService {
 	 **************************************************************************/
 	@DELETE
 	@Path("/{userid}")
-	@Operation(summary = "Delete User", description = "Deletes the authenticated user, removing any other objects in the database that depend on the user.")
+	@Operation(summary = "Delete User", description = "Deletes the authenticated user, removing any other objects in the database that depend on the user. "
+			+ "A user who owns a network cannot be deleted: the request answers 500 with the message \"Cannot orphan networks\". "
+			+ "A request sent while a network is being transferred to the user waits for that transfer to finish, and is then refused for the same reason.")
 	@Produces("application/json")
 
 	@ApiResponse(responseCode = "204", description = "The user was deleted")

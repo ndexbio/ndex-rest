@@ -72,6 +72,7 @@ import org.ndexbio.model.object.NetworkSearchResult;
 import org.ndexbio.model.object.Permissions;
 import org.ndexbio.model.object.ProvenanceEntity;
 import org.ndexbio.model.object.SimpleNetworkQuery;
+import org.ndexbio.model.object.Task;
 import org.ndexbio.model.object.User;
 import org.ndexbio.model.object.network.NetworkIndexLevel;
 import org.ndexbio.model.object.network.NetworkSummaryV3;
@@ -91,6 +92,7 @@ import org.ndexbio.common.models.dao.AccessKeyResolver;
 import org.ndexbio.common.models.dao.FilePermissionResolver;
 import org.ndexbio.common.models.dao.SearchScope;
 import org.ndexbio.common.models.dao.NetworkDAO;
+import org.ndexbio.common.models.dao.TransferredNetwork;
 
 
 public class PostgresNetworkDAO extends NdexDBDAO implements NetworkDAO {
@@ -2299,6 +2301,78 @@ public class PostgresNetworkDAO extends NdexDBDAO implements NetworkDAO {
 	@Override
 	public boolean lockFolderIfWritable(UUID folderId, UUID userId) throws SQLException {
 		return FolderPlacementLock.lockIfWritable(db, permissionResolver, folderId, userId);
+	}
+
+	@Override
+	public TransferredNetwork transferNetwork(UUID networkId, UUID currentOwnerId, User newOwner, UUID shortcutId,
+			UUID shortcutParent) throws SQLException {
+		// These are the rows grantPrivilegeToUser writes for ADMIN, without its commit, and with the
+		// folder cleared by the same statement that changes the owner. grantPrivilegeToUser is not
+		// called because it commits: the owner would be committed before the shortcut is written.
+		//
+		// Ownership and "not in the trash" are conditions of the update, so there is no moment
+		// between a check and the write in which the network can change hands or be trashed.
+		String name;
+		String visibility;
+		boolean showcased;
+		try (PreparedStatement pst = db.prepareStatement(
+				"UPDATE network SET owneruuid = ?, owner = ?, iscomplete = false, parent = NULL"
+				+ " WHERE \"UUID\" = ? AND owneruuid = ? AND is_deleted = false"
+				+ " RETURNING name, visibility, show_in_homepage")) {
+			pst.setObject(1, newOwner.getExternalId());
+			pst.setString(2, newOwner.getUserName());
+			pst.setObject(3, networkId);
+			pst.setObject(4, currentOwnerId);
+			try (ResultSet rs = pst.executeQuery()) {
+				if (!rs.next()) {
+					return null;
+				}
+				name = rs.getString(1);
+				visibility = rs.getString(2);
+				showcased = rs.getBoolean(3);
+			}
+		}
+		if (visibility == null) {
+			// Null is this method's answer for "not transferred", so a row without a visibility must
+			// not be returned as one. Thrown before the commit, so the transfer does not stand; the
+			// old route read the visibility after its commit and failed there.
+			throw new SQLException("The network " + networkId + " has no visibility.");
+		}
+
+		// The owner needs no grant: drop one the new owner held before.
+		try (PreparedStatement pst = db.prepareStatement(
+				"DELETE FROM user_network_membership WHERE user_id = ? AND network_id = ?")) {
+			pst.setObject(1, newOwner.getExternalId());
+			pst.setObject(2, networkId);
+			pst.executeUpdate();
+		}
+
+		// The old owner keeps WRITE on the network they gave away.
+		try (PreparedStatement pst = db.prepareStatement(
+				"INSERT INTO user_network_membership (user_id, network_id, permission_type, show_in_homepage)"
+				+ " VALUES (?, ?, '" + Permissions.WRITE + "', ?)")) {
+			pst.setObject(1, currentOwnerId);
+			pst.setObject(2, networkId);
+			pst.setBoolean(3, showcased);
+			pst.executeUpdate();
+		}
+
+		// On this connection, and not through a ShortcutDAO, which would be a second transaction.
+		PostgresShortcutDAO.insertShortcut(db, shortcutId, currentOwnerId, shortcutParent, name, networkId,
+				FileType.NETWORK);
+
+		return new TransferredNetwork(VisibilityType.valueOf(visibility), PostgresShortcutDAO.NEW_SHORTCUT_VISIBILITY);
+	}
+
+	@Override
+	public String lockLiveUser(UUID userId) throws SQLException {
+		return UserDAO.lockLiveUser(db, userId);
+	}
+
+	@Override
+	public void storeTask(Task task) throws SQLException, NdexException, JsonProcessingException {
+		// On this connection, and not through a TaskDAO, which would be a second transaction.
+		TaskDAO.insertTask(db, task);
 	}
 
 	/**

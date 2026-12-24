@@ -8,11 +8,15 @@ import java.util.UUID;
 import java.util.Map;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.Comparator;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.Set;
+import java.util.TreeSet;
 
 import org.ndexbio.common.models.dao.PurgeResult;
 import org.ndexbio.common.models.dao.RestoredFile;
-import org.ndexbio.common.models.dao.ShortcutDAO;
-import org.ndexbio.common.models.dao.postgresql.UserDAO;
+import org.ndexbio.common.models.dao.TransferredNetwork;
 import org.ndexbio.common.util.NdexUUIDFactory;
 import org.ndexbio.model.exceptions.NdexException;
 import org.ndexbio.model.exceptions.ObjectNotFoundException;
@@ -34,6 +38,7 @@ import org.ndexbio.rest.services.v3.PagingParameters;
 import org.ndexbio.rest.services.v3.files.handlers.AbstractFileTypeHandler;
 import org.ndexbio.rest.services.v3.files.handlers.FileTypeHandlerFactory;
 import org.ndexbio.task.NdexServerQueue;
+import org.ndexbio.task.NdexSystemTask;
 import org.ndexbio.task.SolrTaskDeleteFile;
 import org.ndexbio.task.SolrTaskDeleteFiles;
 import org.ndexbio.task.SolrTaskRebuildFileIdx;
@@ -604,8 +609,22 @@ public class FileServiceV3 extends NdexService {
                           Transfers ownership of one or more networks to another user. Only the owner of a
                           network can transfer it.
 
+                          Each network is moved to the top level of the new owner's account. The old owner keeps
+                          WRITE on it and is left a shortcut to it.
+
+                          **The request is applied as a whole or not at all.** Every network in it is written in
+                          one database transaction, together with the tasks that re-index the networks and the new
+                          shortcuts. If a network cannot be transferred, a write fails or a task cannot be stored,
+                          the transaction is rolled back: no network is transferred, no shortcut is created and
+                          nothing is queued for indexing. The same request can then be sent again.
+
+                          204 is answered once that transaction is committed. The search index is updated
+                          afterwards, by the stored tasks, so a search can show a network under its old owner for a
+                          short time after 204.
+
                           Request body:
-                          - networks: UUIDs of the networks to transfer.
+                          - networks: UUIDs of the networks to transfer. A network named more than once is
+                            transferred once.
                           - newOwner: UUID of the user who becomes their owner. **It must be another user.** A
                             request that names the caller is refused with 400 and changes nothing. The caller
                             already owns every network they could transfer, so such a request asks for a
@@ -613,19 +632,27 @@ public class FileServiceV3 extends NdexService {
                             before any network is looked at, so a request that lists at least one network
                             answers 400 whichever networks they are. A request that lists none is refused
                             first, and still answers 500.
-                          
+                            It must also be the id of a live account. The account is locked for as long as the
+                            transfer runs, so it cannot be deleted in the middle of one: a request to delete it
+                            waits for the transfer, and is then refused because the user owns a network.
+
                           Database Tables:
-                          - network: Updates owneruuid and owner
+                          - network: Updates owneruuid and owner, and clears parent
                           - user_network_membership: Updates permissions for old and new owners
                           - shortcut: Creates shortcut for old owner, in the folder the network was in. If the
                             old owner can no longer write to that folder, the shortcut is created at the top
                             level of their account instead.
-                          
+
                           Response:
-                          - 204 No Content: Success
+                          - 204 No Content: Success. Every network in the request was transferred.
                           - 400 Bad Request: newOwner is the caller
-                          - 401 Unauthorized: Not authenticated, Insufficient permissions
-                          - 500 Internal Server Error: No networks specified for transfer, Missing new owner UUID in request
+                          - 401 Unauthorized: Not authenticated, or a network in the request is not the caller's, is
+                            in the trash or does not exist. Nothing was transferred.
+                          - 404 Not Found: newOwner is not the id of an account, or the account has been deleted.
+                            Nothing was transferred.
+                          - 500 Internal Server Error: No networks specified for transfer, Missing new owner UUID in
+                            request, or a failure while the transfer was being written. A failure before the commit
+                            leaves nothing transferred.
                           """
     )
 	public void transferNetworksOwnership(TransferOwnershipRequest request) throws Exception {
@@ -656,55 +683,105 @@ public class FileServiceV3 extends NdexService {
 					"You cannot transfer a network to yourself: newOwner must be another user.");
 		}
 
-		try (NetworkDAO networkDao = Configuration.getInstance().getDAOFactory().getNetworkDAO();
-			 ShortcutDAO shortcutDao = Configuration.getInstance().getDAOFactory().getShortcutDAO();
-			 UserDAO userDAO = Configuration.getInstance().getDAOFactory().getUserDAO()) {
+		// Distinct, and in a fixed order. A network named twice is transferred once, and two requests
+		// naming the same networks write their rows in the same order, so that one waits for the
+		// other where two orders could deadlock. nullsFirst only keeps a null entry from failing the
+		// sort: it is refused below like any other id that is not a network of the caller's.
+		Set<UUID> networks = new TreeSet<>(Comparator.nullsFirst(Comparator.<UUID>naturalOrder()));
+		networks.addAll(request.getNetworks());
 
-			// Verify current user is the owner
-			for (UUID networkId : request.getNetworks()) {
-				if (!networkDao.isAdmin(networkId, currentUserId)) {
-					throw new UnauthorizedOperationException("You are not the owner of network " + networkId);
-				}
-				// Get network info before transfer
-				UUID parentId = networkDao.getNetworkFolder(networkId);
-				String networkName = networkDao.getNetworkName(networkId);
-				User newUser = userDAO.getUserById(request.getNewOwner(), false, false);
-				if (newUser == null){
-					throw new IllegalArgumentException("No user found with id " + request.getNewOwner() + " to transfer network to.");
-				}
+		// The whole request is one transaction on one connection, committed once (#236). It used to
+		// be three commits for each network: the new owner, then the network's folder, then the old
+		// owner's shortcut on a second connection. A failure in between left a network transferred
+		// with no shortcut, and a request for several networks could stop after some of them.
+		List<NdexSystemTask> indexTasks = new ArrayList<>();
+		try (NetworkDAO networkDao = Configuration.getInstance().getDAOFactory().getNetworkDAO()) {
 
-				// Transfer ownership (this also sets WRITE permission for old owner)
-				networkDao.grantPrivilegeToUser(networkId, request.getNewOwner(), Permissions.ADMIN);
-
-				// Set network's parent to null
-				networkDao.setNetworkFolder(networkId, null);
-				networkDao.commit();
-
-				// Reindex transferred network with updated ownership
-				VisibilityType netVis = networkDao.getNetworkVisibility(networkId);
-				createFileIndex(networkId, newUser, netVis, FileType.NETWORK, false, false);
-
-				// Create shortcut for old owner. The network can still be sitting in a shared folder its
-				// owner has since lost WRITE on, and a shortcut is a new item: it goes into that folder
-				// only if they may write there as it is written, and to their top level otherwise, as a
-				// restore from the trash does. The transfer is already committed, so the DAO decides
-				// that under a lock on the folder instead of refusing.
-				UUID shortcutUUID = NdexUUIDFactory.INSTANCE.createNewNDExUUID();
-				shortcutDao.createShortcutWhereWritable(
-						shortcutUUID,
-						currentUserId,
-						parentId,
-						networkName,
-						networkId,
-						FileType.NETWORK
-				);
-				shortcutDao.commit();
-
-				// Index the new shortcut
-				VisibilityType scVis = shortcutDao.getShortcutVisibility(shortcutUUID);
-				createFileIndex(shortcutUUID, user, scVis, FileType.SHORTCUT, true);
+			// 0. The new owner must be a live account, and must stay one until the commit: a network
+			//    is not handed to an account that has been deleted. This is the first statement of
+			//    the transaction and locks the account's row. Looking the user up on another
+			//    connection first is not enough: the steps below can wait for a folder, and the
+			//    account could be deleted in the meantime. Deleting an account takes a conflicting
+			//    lock on the row before it checks that the user owns no networks, so it waits for
+			//    this request and is then refused; see UserDAO.lockLiveUser.
+			String newOwnerName = networkDao.lockLiveUser(request.getNewOwner());
+			if (newOwnerName == null) {
+				throw new ObjectNotFoundException("User with UUID: " + request.getNewOwner() + " doesn't exist.");
 			}
+			User newOwner = new User();
+			newOwner.setExternalId(request.getNewOwner());
+			newOwner.setUserName(newOwnerName);
+
+			// 1. Every network must be the caller's, before anything is locked or written. This is the
+			//    early answer. The write in step 3 carries the same condition, and that is the one
+			//    that holds if a network changes hands or is trashed in between.
+			Map<UUID, UUID> folderOf = new LinkedHashMap<>();
+			for (UUID networkId : networks) {
+				if (!networkDao.isAdmin(networkId, currentUserId)) {
+					throw notTheOwnerOf(networkId);
+				}
+				folderOf.put(networkId, networkDao.getNetworkFolder(networkId));
+			}
+
+			// 2. Where each old owner's shortcut goes. The network can be sitting in a shared folder
+			//    its owner has since lost WRITE on, and a shortcut is a new item: it goes into that
+			//    folder only if they may write there, and to their top level otherwise, as a restore
+			//    from the trash does. A folder that is refused is not a reason to refuse the transfer.
+			//
+			//    All the folders are locked before the first write, which is the order a folder
+			//    delete takes its locks in; see NetworkDAO.lockFolderIfWritable. They are taken in
+			//    PostgreSQL's order of uuid values, because a forced delete locks the folders it
+			//    covers in that order. The text form of a UUID sorts that way. UUID.compareTo does
+			//    not: it compares each half as a signed number.
+			Set<UUID> folders = new TreeSet<>(Comparator.comparing(UUID::toString));
+			for (UUID folder : folderOf.values()) {
+				if (folder != null) {
+					folders.add(folder);
+				}
+			}
+			Set<UUID> writable = new HashSet<>();
+			for (UUID folder : folders) {
+				if (networkDao.lockFolderIfWritable(folder, currentUserId)) {
+					writable.add(folder);
+				}
+			}
+
+			// 3. The writes.
+			for (UUID networkId : networks) {
+				UUID folder = folderOf.get(networkId);
+				UUID shortcutId = NdexUUIDFactory.INSTANCE.createNewNDExUUID();
+				TransferredNetwork result = networkDao.transferNetwork(networkId, currentUserId, newOwner,
+						shortcutId, writable.contains(folder) ? folder : null);
+				if (result == null) {
+					// Leaving without a commit: the networks transferred so far in this request go back.
+					throw notTheOwnerOf(networkId);
+				}
+				// The network as its new owner's, and the shortcut as the old owner's.
+				indexTasks.add(newFileIndexTask(networkId, newOwner, result.networkVisibility(), FileType.NETWORK, false, false));
+				indexTasks.add(newFileIndexTask(shortcutId, user, result.shortcutVisibility(), FileType.SHORTCUT, true, false));
+			}
+
+			// 4. The index tasks are stored in the same transaction. The search index itself is
+			//    outside it, but what is owed to it is not: a transfer that is committed has its
+			//    re-indexing on record, and one whose tasks cannot be stored is not committed. They
+			//    used to be stored one by one after the commit, each on a connection of its own. A
+			//    failure there answered 500 for a transfer that had been committed, left the networks
+			//    marked incomplete with nothing queued to complete them, and skipped the tasks after
+			//    it. A retry then answered 401, because the caller no longer owned the networks.
+			for (NdexSystemTask task : indexTasks) {
+				networkDao.storeTask(task.createTask());
+			}
+			networkDao.commit();
+
+			// Only now, so that the task runner finds the rows and reads the new owner. This does
+			// not fail the request: the transfer is committed.
+			queueStoredTasks(indexTasks);
 		}
+	}
+
+	/** One answer for a network that is not the caller's, is in the trash or does not exist. */
+	private static UnauthorizedOperationException notTheOwnerOf(UUID networkId) {
+		return new UnauthorizedOperationException("You are not the owner of network " + networkId);
 	}
 
 	@GET

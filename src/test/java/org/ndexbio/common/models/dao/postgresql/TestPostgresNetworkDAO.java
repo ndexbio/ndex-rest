@@ -13,6 +13,7 @@ import static org.easymock.EasyMock.*;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import java.util.Collections;
@@ -22,9 +23,14 @@ import org.easymock.Capture;
 import org.easymock.CaptureType;
 import org.ndexbio.common.models.dao.AccessKeyResolver;
 import org.ndexbio.common.models.dao.FilePermissionResolver;
+import org.ndexbio.common.models.dao.TransferredNetwork;
 import org.ndexbio.model.exceptions.BadRequestException;
 import org.ndexbio.model.object.FileType;
 import org.ndexbio.model.object.Permissions;
+import org.ndexbio.model.object.Status;
+import org.ndexbio.model.object.Task;
+import org.ndexbio.model.object.TaskType;
+import org.ndexbio.model.object.User;
 import org.ndexbio.model.object.network.NetworkIndexLevel;
 import org.ndexbio.model.object.network.VisibilityType;
 
@@ -497,6 +503,167 @@ public class TestPostgresNetworkDAO {
         assertTrue(dao.lockFolderIfWritable(null, VIEWER));
         assertFalse("nothing should be prepared", sql.hasCaptured());
         verify(resolver);
+    }
+
+    // ── transferNetwork: one network changes hands in the DAO's own transaction (issue #236) ────
+    //
+    // The transfer route used to call grantPrivilegeToUser, which commits, then setNetworkFolder, and
+    // then a ShortcutDAO on another connection. FakeJdbc executes no SQL: these tests show which
+    // statements are issued, in what order and on which connection, and that none of them is a
+    // commit. That they do the right thing in PostgreSQL is covered by
+    // docker/test/groups/40-permissions.sh.
+
+    private static final UUID OLD_OWNER = UUID.fromString("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
+    private static final UUID NEW_OWNER = UUID.fromString("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb");
+    private static final UUID NEW_SHORTCUT = UUID.fromString("cccccccc-cccc-cccc-cccc-cccccccccccc");
+    private static final String TRANSFER_UPDATE = "RETURNING name, visibility, show_in_homepage";
+
+    private static User newOwner() {
+        User user = new User();
+        user.setExternalId(NEW_OWNER);
+        user.setUserName("bob");
+        return user;
+    }
+
+    @Test
+    public void testTransferNetworkWritesOwnerFolderPermissionsAndShortcutOnOneConnectionWithoutCommitting()
+            throws Exception {
+        FakeJdbc jdbc = new FakeJdbc().rows(TRANSFER_UPDATE, FakeJdbc.row("Handed over", "PUBLIC", true));
+
+        TransferredNetwork done = new PostgresNetworkDAO(jdbc.connection())
+                .transferNetwork(NET, OLD_OWNER, newOwner(), NEW_SHORTCUT, DEST);
+
+        assertEquals(VisibilityType.PUBLIC, done.networkVisibility());
+        assertEquals(VisibilityType.PRIVATE, done.shortcutVisibility());
+        assertEquals("the caller commits, once for the whole request", 0, jdbc.commits());
+
+        List<FakeJdbc.Issued> issued = jdbc.issued();
+        assertEquals(4, issued.size());
+
+        // The owner and the folder are one statement, so there is no commit to fall between them.
+        FakeJdbc.Issued update = issued.get(0);
+        assertTrue(update.sql(), update.sql().startsWith(
+                "UPDATE network SET owneruuid = ?, owner = ?, iscomplete = false, parent = NULL WHERE"));
+        assertTrue("ownership and not-in-the-trash must be conditions of the write: " + update.sql(),
+                update.contains("\"UUID\" = ? AND owneruuid = ? AND is_deleted = false"));
+        assertEquals(NEW_OWNER, update.binds().get(1));
+        assertEquals("bob", update.binds().get(2));
+        assertEquals(NET, update.binds().get(3));
+        assertEquals(OLD_OWNER, update.binds().get(4));
+
+        FakeJdbc.Issued dropGrant = issued.get(1);
+        assertTrue(dropGrant.sql(), dropGrant.sql().startsWith(
+                "DELETE FROM user_network_membership WHERE user_id = ? AND network_id = ?"));
+        assertEquals("the new owner's earlier grant", NEW_OWNER, dropGrant.binds().get(1));
+        assertEquals(NET, dropGrant.binds().get(2));
+
+        FakeJdbc.Issued keepWrite = issued.get(2);
+        assertTrue(keepWrite.sql(), keepWrite.contains("INSERT INTO user_network_membership", "'WRITE'"));
+        assertEquals("the old owner keeps WRITE", OLD_OWNER, keepWrite.binds().get(1));
+        assertEquals(NET, keepWrite.binds().get(2));
+        assertEquals("with the network's showcase flag, as grantPrivilegeToUser writes it", true,
+                keepWrite.binds().get(3));
+
+        // On the same connection as the three statements before it.
+        FakeJdbc.Issued shortcut = issued.get(3);
+        assertTrue(shortcut.sql(), shortcut.sql().startsWith("insert into shortcut"));
+        assertEquals(NEW_SHORTCUT, shortcut.binds().get(1));
+        assertEquals("named after the network", "Handed over", shortcut.binds().get(4));
+        assertEquals("NETWORK", shortcut.binds().get(5));
+        assertEquals(NET, shortcut.binds().get(6));
+        assertEquals("it belongs to the old owner", OLD_OWNER, shortcut.binds().get(7));
+        assertEquals("in the folder the caller locked", DEST, shortcut.binds().get(8));
+    }
+
+    @Test
+    public void testTransferNetworkWithNoFolderForTheShortcutWritesItAtTheTopLevel() throws Exception {
+        FakeJdbc jdbc = new FakeJdbc().rows(TRANSFER_UPDATE, FakeJdbc.row("Handed over", "PRIVATE", false));
+
+        new PostgresNetworkDAO(jdbc.connection()).transferNetwork(NET, OLD_OWNER, newOwner(), NEW_SHORTCUT, null);
+
+        FakeJdbc.Issued shortcut = jdbc.issued("insert into shortcut").get(0);
+        assertTrue("the parent must be bound, as NULL", shortcut.binds().containsKey(8));
+        assertNull(shortcut.binds().get(8));
+    }
+
+    /**
+     * One answer for an id that is not in use, a network in the trash and a network that belongs to
+     * someone else: the update matches no row. Nothing else is written, so a caller that stops there
+     * has nothing of this network to undo.
+     */
+    @Test
+    public void testTransferNetworkReturnsNullAndWritesNothingElseWhenTheCallerOwnsNoSuchLiveNetwork()
+            throws Exception {
+        FakeJdbc jdbc = new FakeJdbc();
+
+        assertNull(new PostgresNetworkDAO(jdbc.connection())
+                .transferNetwork(NET, OLD_OWNER, newOwner(), NEW_SHORTCUT, DEST));
+
+        assertEquals(1, jdbc.issued().size());
+        assertTrue(jdbc.issued().get(0).sql().startsWith("UPDATE network SET owneruuid"));
+    }
+
+    /**
+     * Null is the answer for "not transferred", so a row without a visibility must not come back as
+     * one. It fails before the commit; the old route read the visibility after its commit.
+     */
+    @Test
+    public void testTransferNetworkFailsWhenTheNetworkHasNoVisibility() throws Exception {
+        FakeJdbc jdbc = new FakeJdbc().rows(TRANSFER_UPDATE, FakeJdbc.row("Handed over", null, false));
+
+        assertThrows(SQLException.class, () -> new PostgresNetworkDAO(jdbc.connection())
+                .transferNetwork(NET, OLD_OWNER, newOwner(), NEW_SHORTCUT, DEST));
+        assertEquals(0, jdbc.commits());
+    }
+
+    // ── what a transfer does on the same connection besides the networks (review of issue #236) ──
+
+    /**
+     * The new owner's account is checked and locked in the transfer's own transaction. A look-up on
+     * another connection is an answer at one moment, and the account could be deleted while the
+     * transfer waits for a folder. FOR KEY SHARE conflicts with the FOR UPDATE that deleting an
+     * account takes first (TestUserDAO), and with nothing an ordinary update of the row takes.
+     */
+    @Test
+    public void testLockLiveUserLocksTheLiveAccountRowAndReturnsItsName() throws Exception {
+        FakeJdbc jdbc = new FakeJdbc().rows("FROM ndex_user", FakeJdbc.row("bob"));
+
+        assertEquals("bob", new PostgresNetworkDAO(jdbc.connection()).lockLiveUser(NEW_OWNER));
+
+        assertEquals(1, jdbc.issued().size());
+        FakeJdbc.Issued lock = jdbc.issued().get(0);
+        assertEquals("SELECT user_name FROM ndex_user WHERE \"UUID\" = ? AND is_deleted = false FOR KEY SHARE",
+                lock.sql());
+        assertEquals(NEW_OWNER, lock.binds().get(1));
+    }
+
+    @Test
+    public void testLockLiveUserAnswersNullForAnIdThatIsNotALiveAccount() throws Exception {
+        assertNull(new PostgresNetworkDAO(new FakeJdbc().connection()).lockLiveUser(NEW_OWNER));
+    }
+
+    /**
+     * A task is stored on the DAO's connection and not committed, so that it is committed with the
+     * change it follows or not at all. Stored through a TaskDAO it would be a second transaction.
+     */
+    @Test
+    public void testStoreTaskInsertsTheTaskOnTheDaosConnectionAndCommitsNothing() throws Exception {
+        FakeJdbc jdbc = new FakeJdbc();
+        Task task = new Task();
+        task.setExternalId(NEW_SHORTCUT);
+        task.setTaskType(TaskType.SYS_SOLR_REBUILD_NETWORK_INDEX);
+        task.setStatus(Status.QUEUED);
+        task.setResource(NET.toString());
+
+        new PostgresNetworkDAO(jdbc.connection()).storeTask(task);
+
+        assertEquals(1, jdbc.issued().size());
+        FakeJdbc.Issued insert = jdbc.issued().get(0);
+        assertTrue(insert.sql(), insert.sql().startsWith("insert into task"));
+        assertEquals(NEW_SHORTCUT, insert.binds().get(1));
+        assertEquals("QUEUED", insert.binds().get(4));
+        assertEquals(NET.toString(), insert.binds().get(15));
+        assertEquals("the caller commits", 0, jdbc.commits());
     }
 
     // ── certified must stay in the shared-listing projection ──────────────────

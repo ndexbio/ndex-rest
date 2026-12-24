@@ -928,8 +928,10 @@ w_db_expect "the folder is renamed and the move is kept" "w235-raced-folder|${W_
   "SELECT name || '|' || parent FROM core.folder WHERE \\\"UUID\\\"='${W_MV_F}'"
 
 # 4. The folder a network sits in is trashed while the network is being transferred. The transfer
-#    decides where the old owner's shortcut goes before it commits, and writes the shortcut in a
-#    later transaction. That transaction must decide again, or the shortcut lands in the trash.
+#    locks that folder before it writes anything, so it waits for the trashing, then finds the
+#    folder gone and puts the old owner's shortcut at their top level. Until #236 the shortcut was
+#    written in a second transaction, after the transfer had been committed, and that transaction
+#    had to decide again.
 W_TR=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/folders/" '{"name":"write-check-235-transfer"}')
 [[ -n "${W_TR}" ]] || api_fail "#235: could not create the folder to trash during a transfer"
 W_TR_NET=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/copy" "{\"fileId\":\"${V3_PUB_UUID}\",\"type\":\"NETWORK\",\"targetId\":\"${W_TR}\"}")
@@ -1190,6 +1192,159 @@ ts_untouched "the refused transfer moved nothing and wrote no shortcut"
 w_expect "another user names themselves as the new owner of a network that is not theirs" 400 \
   "${B_AUTH}" POST "${BASE_URL}/v3/files/sharing/transfer" "{\"networks\":[\"${TS_NET}\"],\"newOwner\":\"${P_UID2}\"}"
 ts_untouched "that request changed nothing either"
+
+# ── an ownership transfer is applied as a whole or not at all (#236) ──
+# The route used to commit three times for each network: the new owner, then the network's folder,
+# then the old owner's shortcut on a second connection. A failure in between left a network
+# transferred with no shortcut, and a request for several networks stopped after some of them. The
+# whole request is now one transaction.
+T_F=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/folders/" '{"name":"transfer-236"}')
+[[ -n "${T_F}" ]] || api_fail "#236: could not create the folder"
+T_N1=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/copy" "{\"fileId\":\"${V3_PUB_UUID}\",\"type\":\"NETWORK\",\"targetId\":\"${T_F}\"}")
+T_N2=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/copy" "{\"fileId\":\"${V3_PUB_UUID}\",\"type\":\"NETWORK\",\"targetId\":\"${T_F}\"}")
+T_N3=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/copy" "{\"fileId\":\"${V3_PUB_UUID}\",\"type\":\"NETWORK\"}")
+T_N4=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/copy" "{\"fileId\":\"${V3_PUB_UUID}\",\"type\":\"NETWORK\"}")
+T_N5=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/copy" "{\"fileId\":\"${V3_PUB_UUID}\",\"type\":\"NETWORK\"}")
+T_N6=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/copy" "{\"fileId\":\"${V3_PUB_UUID}\",\"type\":\"NETWORK\",\"targetId\":\"${T_F}\"}")
+T_N7=$(w_make "${A_AUTH}" "${BASE_URL}/v3/files/copy" "{\"fileId\":\"${V3_PUB_UUID}\",\"type\":\"NETWORK\"}")
+T_NOT_MINE=$(w_make "${B_AUTH}" "${BASE_URL}/v3/files/copy" "{\"fileId\":\"${V3_PUB_UUID}\",\"type\":\"NETWORK\"}")
+[[ -n "${T_N1}" && -n "${T_N2}" && -n "${T_N3}" && -n "${T_N4}" && -n "${T_N5}" && -n "${T_N6}" && -n "${T_N7}" && -n "${T_NOT_MINE}" ]] \
+  || api_fail "#236: could not copy the networks to transfer"
+wait_for_task_queue_drain "the #236 networks"
+t_state() { # network uuid -> owner | folder | shortcuts to it | permission rows on it
+  psql_ndex "SELECT owneruuid || '|' || COALESCE(parent::text,'top') || '|' || (SELECT count(*) FROM core.shortcut WHERE target='$1') || '|' || (SELECT count(*) FROM core.user_network_membership WHERE network_id='$1') FROM core.network WHERE \\\"UUID\\\"='$1'"
+}
+T_MINE="${P_UID1}|${T_F}|0|0"
+T_GIVEN="${P_UID2}|top|1|1"
+
+# 1. The caller owns the first network and not the second. The first used to be transferred and
+#    committed before the second was looked at, and the request then answered 401.
+w_expect "a request naming a network the caller does not own is refused" 401 \
+  "${A_AUTH}" POST "${BASE_URL}/v3/files/sharing/transfer" "{\"networks\":[\"${T_N1}\",\"${T_NOT_MINE}\"],\"newOwner\":\"${P_UID2}\"}"
+p_expect "and transfers none of the caller's own networks either" "$(t_state "${T_N1}")" "${T_MINE}"
+p_expect "the other user's network is where it was" "$(t_state "${T_NOT_MINE}")" "${P_UID2}|top|0|0"
+
+# 2. A write fails after another network of the request has been written. The failure is the one
+#    #236 was filed for: the old owner's shortcut cannot be inserted. It is brought about with a
+#    constraint that refuses a shortcut to one network, the one the route writes last. The route
+#    writes the networks of a request in the order of java.util.UUID.compareTo.
+if m_sorts_before "${T_N1}" "${T_N2}"; then T_FIRST="${T_N1}"; T_LAST="${T_N2}"; else T_FIRST="${T_N2}"; T_LAST="${T_N1}"; fi
+psql_ndex "ALTER TABLE core.shortcut ADD CONSTRAINT it236_no_shortcut CHECK (target <> '${T_LAST}') NOT VALID" >/dev/null
+w_db_expect "the constraint that makes one shortcut insert fail is in place" 1 \
+  "SELECT count(*) FROM pg_constraint WHERE conname='it236_no_shortcut'"
+w_expect "a transfer whose second shortcut cannot be written fails" 500 \
+  "${A_AUTH}" POST "${BASE_URL}/v3/files/sharing/transfer" "{\"networks\":[\"${T_FIRST}\",\"${T_LAST}\"],\"newOwner\":\"${P_UID2}\"}"
+psql_ndex "ALTER TABLE core.shortcut DROP CONSTRAINT it236_no_shortcut" >/dev/null
+w_db_expect "the constraint is removed again" 0 \
+  "SELECT count(*) FROM pg_constraint WHERE conname='it236_no_shortcut'"
+p_expect "the network whose shortcut failed kept its owner and its folder" "$(t_state "${T_LAST}")" "${T_MINE}"
+p_expect "and so did the network that had already been written" "$(t_state "${T_FIRST}")" "${T_MINE}"
+
+# 3. The same request with nothing in its way.
+w_expect "the same transfer succeeds once nothing stops the shortcut" 204 \
+  "${A_AUTH}" POST "${BASE_URL}/v3/files/sharing/transfer" "{\"networks\":[\"${T_FIRST}\",\"${T_LAST}\"],\"newOwner\":\"${P_UID2}\"}"
+p_expect "the first network is the new owner's, at their top level, with one shortcut and one grant" "$(t_state "${T_FIRST}")" "${T_GIVEN}"
+p_expect "and so is the second" "$(t_state "${T_LAST}")" "${T_GIVEN}"
+w_db_expect "the old owner's two shortcuts are in the folder the networks were in" 2 \
+  "SELECT count(*) FROM core.shortcut WHERE parent='${T_F}' AND owneruuid='${P_UID1}' AND target IN ('${T_N1}','${T_N2}')"
+w_db_expect "the old owner keeps WRITE on both" 2 \
+  "SELECT count(*) FROM core.user_network_membership WHERE user_id='${P_UID1}' AND permission_type='WRITE' AND network_id IN ('${T_N1}','${T_N2}')"
+
+# 4. newOwner must be the id of an account. It is looked up before any network is read.
+w_expect "a transfer to an id that is not an account is refused" 404 \
+  "${A_AUTH}" POST "${BASE_URL}/v3/files/sharing/transfer" "{\"networks\":[\"${T_N3}\"],\"newOwner\":\"00000000-0000-0000-0000-000000000236\"}"
+p_expect "and leaves the network with its owner" "$(t_state "${T_N3}")" "${P_UID1}|top|0|0"
+
+# 5. A network named twice is transferred once. The second mention used to answer 401, after the
+#    first had been committed: by then the caller no longer owned the network.
+w_expect "a request naming the same network twice is accepted" 204 \
+  "${A_AUTH}" POST "${BASE_URL}/v3/files/sharing/transfer" "{\"networks\":[\"${T_N3}\",\"${T_N3}\"],\"newOwner\":\"${P_UID2}\"}"
+p_expect "and transfers it once, leaving one shortcut" "$(t_state "${T_N3}")" "${T_GIVEN}"
+
+# 6. The tasks that re-index the networks and the shortcuts are stored in the same transaction. They
+#    used to be stored after the commit, each on a connection of its own. When the first could not
+#    be stored the request answered 500 for a transfer that had been committed, the networks stayed
+#    marked incomplete with nothing queued to complete them, and a retry answered 401 because the
+#    caller no longer owned them. The failure is brought about the same way as in 2, on the task
+#    table.
+wait_for_task_queue_drain "the #236 transfers so far"
+T_TASKS_BEFORE=$(psql_ndex "SELECT count(*) FROM core.task")
+psql_ndex "ALTER TABLE core.task ADD CONSTRAINT it236_no_index_task CHECK (resource NOT IN ('${T_N4}','${T_N5}')) NOT VALID" >/dev/null
+w_db_expect "the constraint that keeps an index task from being stored is in place" 1 \
+  "SELECT count(*) FROM pg_constraint WHERE conname='it236_no_index_task'"
+w_expect "a transfer whose index tasks cannot be stored fails" 500 \
+  "${A_AUTH}" POST "${BASE_URL}/v3/files/sharing/transfer" "{\"networks\":[\"${T_N4}\",\"${T_N5}\"],\"newOwner\":\"${P_UID2}\"}"
+psql_ndex "ALTER TABLE core.task DROP CONSTRAINT it236_no_index_task" >/dev/null
+w_db_expect "that constraint is removed again" 0 \
+  "SELECT count(*) FROM pg_constraint WHERE conname='it236_no_index_task'"
+p_expect "it transferred neither network" "$(t_state "${T_N4}")$(t_state "${T_N5}")" "${P_UID1}|top|0|0${P_UID1}|top|0|0"
+w_db_expect "and stored no task" "${T_TASKS_BEFORE}" "SELECT count(*) FROM core.task"
+w_expect "so the same request can simply be sent again" 204 \
+  "${A_AUTH}" POST "${BASE_URL}/v3/files/sharing/transfer" "{\"networks\":[\"${T_N4}\",\"${T_N5}\"],\"newOwner\":\"${P_UID2}\"}"
+p_expect "and transfers both" "$(t_state "${T_N4}")$(t_state "${T_N5}")" "${T_GIVEN}${T_GIVEN}"
+w_db_expect "storing four tasks with the transfer: two networks and two shortcuts" "$(( T_TASKS_BEFORE + 4 ))" \
+  "SELECT count(*) FROM core.task"
+wait_for_task_queue_drain "the #236 index tasks"
+# A transfer marks the network incomplete and its index task marks it complete again, so this shows
+# that the tasks stored by the transaction were handed to the queue after the commit and have run.
+w_db_expect "the stored tasks ran: both networks are complete again" 2 \
+  "SELECT count(*) FROM core.network WHERE \\\"UUID\\\" IN ('${T_N4}','${T_N5}') AND iscomplete"
+w_db_expect "and so did the tasks of the two shortcuts" 2 \
+  "SELECT count(*) FROM core.task WHERE status='COMPLETED' AND resource IN (SELECT \\\"UUID\\\"::text FROM core.shortcut WHERE target IN ('${T_N4}','${T_N5}'))"
+
+# 7. The new owner's account is deleted while the transfer to it is running. The transfer locks the
+#    account's row before anything else, and a delete of the account locks the same row before it
+#    checks that the user owns no network. The new owner used to be looked up on another connection
+#    before the transfer took its locks: the account could be deleted while the transfer waited for
+#    a folder, both requests answered 204, and the network was left owned by a deleted account.
+#
+#    Here the transfer comes first. It is made to wait for the network's folder, and the delete of
+#    the account is sent meanwhile. The delete must wait for the transfer and then be refused.
+t_new_account() { # user name, password -> its uuid
+  local body="{\"userName\":\"$1\",\"password\":\"$2\",\"emailAddress\":\"$1@ndex-integration.local\",\"firstName\":\"Transfer\",\"lastName\":\"Target\"}"
+  local code
+  code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "${BASE_URL}/v2/user" -H 'Content-Type: application/json' -d "${body}")
+  [[ "${code}" == "201" ]] || api_fail "#236: creating the account $1 returned HTTP ${code}"
+  curl -s -u "$1:$2" "${BASE_URL}/v2/user?username=$1" | grep -oE '"externalId":"[0-9a-f-]{36}"' | cut -d'"' -f4 || true
+}
+t_waiting_for_a_folder() { psql_ndex "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query ILIKE '%from folder%for share%'"; }
+T_GONE_AUTH='xfer236first:Xfer236First!'
+T_GONE=$(t_new_account xfer236first 'Xfer236First!')
+[[ -n "${T_GONE}" ]] || api_fail "#236: could not read the id of the account to delete"
+w_hold "SELECT 1 FROM core.folder WHERE \\\"UUID\\\" = '${T_F}' FOR UPDATE"
+T_BODY="{\"networks\":[\"${T_N6}\"],\"newOwner\":\"${T_GONE}\"}"
+T_OUT=$(mktemp /tmp/ndex-it-236-XXXXXX)
+curl -s -o /dev/null -w '%{http_code}' -X POST -u "${A_AUTH}" -H 'Content-Type: application/json' -d "${T_BODY}" \
+  "${BASE_URL}/v3/files/sharing/transfer" > "${T_OUT}" &
+T_PID=$!
+T_WAITED=0
+until [[ "$(t_waiting_for_a_folder)" == "1" ]]; do
+  [[ ${T_WAITED} -ge 20 ]] && api_fail "#236: the transfer never got as far as waiting for the folder"
+  sleep 1; (( T_WAITED += 1 )) || true
+done
+T_DEL_HTTP=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE -u "${T_GONE_AUTH}" "${BASE_URL}/v2/user/${T_GONE}")
+w_released "the delete of the account waited for the transfer to it"
+wait "${T_PID}" || true
+T_XFER_HTTP=$(cat "${T_OUT}"); rm -f "${T_OUT}"
+p_expect "the transfer to the account is accepted" "${T_XFER_HTTP}" 204
+p_expect "and the delete of the account is then refused: it owns a network now" "${T_DEL_HTTP}" 500
+w_db_expect "the account is still live" f "SELECT is_deleted FROM core.ndex_user WHERE \\\"UUID\\\"='${T_GONE}'"
+p_expect "and owns the network" "$(t_state "${T_N6}")" "${T_GONE}|top|1|1"
+
+# 8. The other order: the delete of the account comes first. It is stood in for by a transaction
+#    that takes the lock a delete takes on the account's row, holds it, and then marks the account
+#    deleted, as UserDAO.deleteUserById does. The transfer must wait for it and then find no account.
+T_LATE=$(t_new_account xfer236late 'Xfer236Late!')
+[[ -n "${T_LATE}" ]] || api_fail "#236: could not read the id of the account that is deleted first"
+w_hold "SELECT 1 FROM core.ndex_user WHERE \\\"UUID\\\" = '${T_LATE}' FOR UPDATE" \
+       "UPDATE core.ndex_user SET is_deleted = true WHERE \\\"UUID\\\" = '${T_LATE}'"
+w_expect "a transfer to an account that is being deleted is refused" 404 \
+  "${A_AUTH}" POST "${BASE_URL}/v3/files/sharing/transfer" "{\"networks\":[\"${T_N7}\"],\"newOwner\":\"${T_LATE}\"}"
+w_released "it was refused only once the delete had committed"
+p_expect "and leaves the network with its owner" "$(t_state "${T_N7}")" "${P_UID1}|top|0|0"
+
+# Every accepted transfer queued a re-index; let those finish before the server is restarted below.
+wait_for_task_queue_drain "the #236 transfers"
 
 fi
 

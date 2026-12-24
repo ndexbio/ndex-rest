@@ -32,6 +32,7 @@ package org.ndexbio.common.models.dao.postgresql;
 
 import java.io.IOException;
 import java.security.NoSuchAlgorithmException;
+import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -94,6 +95,11 @@ public class UserDAO extends NdexDBDAO {
 	
 	public UserDAO() throws SQLException {
 		super();
+	}
+
+	/** Over a connection the caller supplies, so that unit tests can script it. */
+	UserDAO(Connection conn) {
+		super(conn);
 	}
 
 	/**************************************************************************
@@ -782,8 +788,54 @@ public class UserDAO extends NdexDBDAO {
 	}
 
 
+	/**
+	 * Establishes on {@code db}, in the transaction that is open there, that {@code userId} is the id
+	 * of a live account, and keeps that account from being deleted until the transaction ends.
+	 *
+	 * <p>A request that hands something to another user calls this before its first write, on the
+	 * connection that makes the change. Looking the user up beforehand, on another connection, is an
+	 * answer at one moment: the account can be deleted after it, and a transfer of ownership then
+	 * leaves a network owned by a deleted account (found in the review of issue #236).</p>
+	 *
+	 * <p>This is one half of a protocol, and {@link #deleteUserById} is the other. It locks the same
+	 * row {@code FOR UPDATE} before it looks for networks the user owns. So either the delete waits
+	 * for this transaction and then finds the network it was given, and is refused; or this call
+	 * waits for the delete and then finds no live account.</p>
+	 *
+	 * <p>{@code FOR KEY SHARE} is the weakest lock that conflicts with the delete's, and is used on
+	 * purpose. It does not conflict with an ordinary update of the row, so the storage triggers on
+	 * {@code network}, which update the owner's row whenever one of their networks is inserted or
+	 * trashed, do not wait for a transfer to this user, and no lock order is added between this row
+	 * and the folders and networks a delete of a folder locks.</p>
+	 *
+	 * @return the account's user name, or null if {@code userId} is not the id of a live account.
+	 *         Nothing stays locked in that case.
+	 */
+	static String lockLiveUser(Connection db, UUID userId) throws SQLException {
+		try (PreparedStatement st = db.prepareStatement(
+				"SELECT user_name FROM ndex_user WHERE \"UUID\" = ? AND is_deleted = false FOR KEY SHARE")) {
+			st.setObject(1, userId);
+			try (ResultSet rs = st.executeQuery()) {
+				return rs.next() ? rs.getString(1) : null;
+			}
+		}
+	}
+
 	public void deleteUserById(UUID id) throws NdexException, ObjectNotFoundException, SQLException {
 		Preconditions.checkArgument(null != id, "UUID required");
+
+		// The account's row is locked before the check below, and not only by the update at the
+		// end. A request that is giving this user a network holds a lock on the row from before
+		// its first write (lockLiveUser), so this waits for it and then sees the network. Without
+		// the lock the check could pass while that request was still running, and the account was
+		// deleted with a network on its way to it. "for update" is the mode that conflicts with
+		// lockLiveUser; the update of is_deleted below does not.
+		try (PreparedStatement st = db.prepareStatement("select 1 from ndex_user where \"UUID\" = ? for update")) {
+			st.setObject(1, id);
+			try (ResultSet rs = st.executeQuery()) {
+				rs.next();
+			}
+		}
 
 		try (PreparedStatement st = db.prepareStatement("select 1 from network where owneruuid = ? and is_deleted = false limit 1 ")) {
 			st.setObject(1, id);
