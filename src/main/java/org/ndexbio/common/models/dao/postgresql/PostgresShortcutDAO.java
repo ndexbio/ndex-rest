@@ -43,12 +43,27 @@ public class PostgresShortcutDAO extends NdexDBDAO implements ShortcutDAO {
 		this.permissionResolver = resolver;
 	}
 	
+	/** The visibility every new shortcut is created with. */
+	static final VisibilityType NEW_SHORTCUT_VISIBILITY = VisibilityType.PRIVATE;
+
 	@Override
 	public NdexObjectUpdateStatus createShortcut(final UUID shortcutUUID, final UUID ownerId, final UUID parentUUID, final String name, final UUID targetUUID, final FileType targetType) throws SQLException {
+		return insertShortcut(db, shortcutUUID, ownerId, parentUUID, name, targetUUID, targetType);
+	}
+
+	/**
+	 * Inserts a shortcut on {@code db}, in the transaction that is open there, and commits nothing.
+	 *
+	 * <p>It is a static method on a connection so that {@code PostgresNetworkDAO.transferNetwork} can
+	 * write the old owner's shortcut in the transaction that changes the network's owner (issue
+	 * #236). Each DAO holds a connection of its own, so a shortcut created through a
+	 * {@code ShortcutDAO} would be a second transaction, committed separately.</p>
+	 */
+	static NdexObjectUpdateStatus insertShortcut(Connection db, final UUID shortcutUUID, final UUID ownerId, final UUID parentUUID, final String name, final UUID targetUUID, final FileType targetType) throws SQLException {
 		Timestamp t = new Timestamp(System.currentTimeMillis());
-		
+
 		String sqlStr = "insert into shortcut (\"UUID\", creation_time, modification_time, is_deleted, name, target_type, target, visibility, owneruuid, parent) values"
-				+ "(?, ?, ?, false, ?, ?, ?, 'PRIVATE',?, ?) ";
+				+ "(?, ?, ?, false, ?, ?, ?, '" + NEW_SHORTCUT_VISIBILITY + "',?, ?) ";
 		try (PreparedStatement pst = db.prepareStatement(sqlStr)) {
 			pst.setObject(1, shortcutUUID);
 			pst.setTimestamp(2, t);
@@ -70,12 +85,6 @@ public class PostgresShortcutDAO extends NdexDBDAO implements ShortcutDAO {
 	@Override
 	public boolean lockFolderIfWritable(UUID folderId, UUID userId) throws SQLException {
 		return FolderPlacementLock.lockIfWritable(db, permissionResolver, folderId, userId);
-	}
-
-	@Override
-	public NdexObjectUpdateStatus createShortcutWhereWritable(final UUID shortcutUUID, final UUID ownerId, final UUID preferredParent, final String name, final UUID targetUUID, final FileType targetType) throws SQLException {
-		UUID parent = lockFolderIfWritable(preferredParent, ownerId) ? preferredParent : null;
-		return createShortcut(shortcutUUID, ownerId, parent, name, targetUUID, targetType);
 	}
 
 	/**

@@ -176,9 +176,50 @@ the Network in the caller's Home folder. A refused upload leaves no Network and 
 **Transferring a network.** `POST /v3/files/sharing/transfer` moves the Network to the new owner's
 Home folder and leaves the old owner a Shortcut to it. The Shortcut is a new item. It is created in
 the Folder the Network was in if the old owner can write to that Folder, and in the old owner's
-Home folder otherwise. The Shortcut is written in a transaction after the transfer is committed, and
-that transaction decides where it goes, under the lock described below. A Folder trashed while the
-transfer runs means the Home folder, not a failed transfer.
+Home folder otherwise. A Folder trashed while the transfer runs means the Home folder, not a failed
+transfer.
+
+The whole request is one transaction ([#236](https://github.com/ndexbio/ndex-rest/issues/236)). For
+every Network in it, the new owner, the move to the new owner's Home folder, the old owner's `write`
+permission, the old owner's Shortcut and the tasks that re-index the Network and the Shortcut are
+written on one connection and committed once. A request that cannot be applied to every Network it
+names changes nothing. It runs in these steps:
+
+1. It locks the new owner's account and checks that it is live (`NetworkDAO.lockLiveUser`). An id
+   that is not an account, or an account that has been deleted, ends the request with `404`.
+2. It checks that the caller owns every Network. This is the early answer, before any Folder is
+   locked.
+3. It locks the Folder each Network is in, under the lock described below, and learns from that
+   whether the old owner's Shortcut may go there. All the Folders are locked before the first write.
+4. It writes each Network (`NetworkDAO.transferNetwork`). Ownership and "not in the trash" are
+   conditions of the write itself, so a Network that changes hands or is trashed after step 2 ends
+   the request with `401`, and what the request had written by then is rolled back.
+5. It stores the index tasks (`NetworkDAO.storeTask`), commits, and only then hands the tasks to the
+   queue.
+
+**The new owner's account.** The account is locked in the transfer's own transaction, as its first
+statement, and not looked up beforehand on another connection. Step 3 can wait for a Folder, and an
+account looked up before that wait could be deleted during it: both requests then succeeded and the
+Network was left owned by a deleted account. Deleting an account (`UserDAO.deleteUserById`) locks the
+same row before it checks that the user owns no Network. Whichever request comes second waits for
+the first. A delete that comes second finds the Network and is refused; a transfer that comes second
+finds no live account. The transfer's lock is `FOR KEY SHARE` and the delete's is `FOR UPDATE`. The
+weaker lock is used on purpose: it conflicts with the delete and with nothing else, so the storage
+triggers on `network`, which update the owner's row in `ndex_user`, do not wait for a transfer to
+that user.
+
+**The index tasks.** The search index is outside the transaction, but the record of what is owed to
+it is not. The tasks are stored with the transfer, so a transfer that is committed has its
+re-indexing on record, and a transfer whose tasks cannot be stored is rolled back, with nothing of
+it left behind. `204` is answered once the transaction is committed; the index is updated
+afterwards, by the tasks. Before this the tasks were stored after the commit, each on a connection of its own. A
+failure there answered `500` for a transfer that had been committed, left the Networks marked
+incomplete with nothing queued to complete them, skipped the tasks after it, and made a retry answer
+`401`, because the caller no longer owned the Networks.
+
+Before 3.1.0 the route committed three times for each Network: the new owner, then the Network's
+Folder, then the Shortcut on a second connection. A failure in between left a Network transferred
+with no Shortcut for the old owner, and a request for several Networks stopped after some of them.
 
 **A destination can change while a request is running.** A request checks the destination when it
 starts. The Folder can be moved to the trash, or the caller's access withdrawn, before the request
@@ -215,6 +256,16 @@ lock the destination before they insert the Network. One consequence is that the
 locked while a copy regenerates the Network's files, so renaming or deleting that Folder waits for
 the copy.
 
+A transfer of ownership locks the Folders of all its Networks before its first write, for the same
+reason. It takes them in the order PostgreSQL sorts `uuid` values in, which is the order a forced
+delete locks the Folders it covers in, so the two take the same Folders in the same order. That is
+not the order of `java.util.UUID.compareTo`, which compares each half of a UUID as a signed number.
+The Networks themselves are written in `compareTo` order, as `POST /v3/batch/files/move` writes its
+files, so two requests naming the same Networks write their rows in the same order.
+Before the Folders it locks the new owner's row in `ndex_user`, `FOR KEY SHARE`. That lock conflicts
+only with the `FOR UPDATE` a delete of that account takes, which is the first lock a delete of an
+account takes, so neither request holds anything the other needs while it waits.
+
 Not covered:
 
 * Access withdrawn after the second check does not stop a request. The second check reads the
@@ -232,9 +283,26 @@ Not covered:
   goes through the same code as `POST /v3/networks`, so the rule is applied and a refused upload
   stores nothing. The Folder is checked when the file is posted, not when the URL is issued, and
   that servlet reports every failure as `500`, so a refused Folder answers `500` there and not `401`.
-* The transfer itself is not one transaction: the Network changes owner in one and the old owner's
-  Shortcut is written in another, and a request for several Networks commits them one at a time. A
-  failure in between is tracked in [#236](https://github.com/ndexbio/ndex-rest/issues/236).
+* A transfer reads the Folder each Network is in before it locks that Folder. If the Network's owner
+  moves it in between, the old owner's Shortcut is created in the Folder the Network was read in, when
+  the old owner can write to it, and not in the Folder it was moved to. The Network still ends in
+  the new owner's Home folder.
+* A transfer's index tasks are committed with it, but running them is not part of the request. If
+  the server stops after the commit and before the tasks are handed to the queue, or before they
+  have run, their rows stay in the task table as `QUEUED`. At start-up the server puts queued tasks
+  back on the queue, but it cannot rebuild a file index task from its row, which records only the
+  file's id, and skips it. The Networks then stay marked incomplete until they are indexed again.
+  This is so for every request that queues a file index task, not only a transfer.
+* A failure after a transfer's commit, such as the database connection failing as it is returned,
+  can still answer with an error for a transfer that was committed. Nothing lets a caller establish
+  afterwards which it was. A request carries nothing that identifies it, so the server cannot say
+  whether an earlier request was committed, and cannot tell a request that is sent again from a new
+  transfer. The Network's owner, read afterwards, does not settle it either. If the transfer was
+  committed and the new owner has transferred the Network back since, the caller owns it again, as
+  they would after a rollback; sending the request again then transfers the Network a second time
+  and leaves the caller a second Shortcut. Only an answer that comes from a check of the request
+  (`400`, `401`, `404`) establishes that nothing was transferred. After a `500`, sending the request
+  again is a new transfer, to be sent only if the caller still wants the Networks transferred.
 * Moving a Folder locks its new parent and then the Folder itself. A forced delete that covers both
   locks them in UUID order, so the two can still deadlock; PostgreSQL aborts one of them and nothing
   is left half written.
@@ -674,6 +742,29 @@ In the API, we will add a new **files** endpoint in NDEx to handle folders and s
 
   The old owner is left a shortcut to each transferred network. Where that shortcut is created is
   described in [Putting an item into a folder](#putting-an-item-into-a-folder).
+
+  The request is applied as a whole or not at all
+  ([#236](https://github.com/ndexbio/ndex-rest/issues/236)). If any Network in it is not the caller's,
+  is in the trash or does not exist, the request answers `401` and no Network is transferred. A
+  Network named more than once is transferred once.
+
+  `204` is answered once the request's transaction is committed, and every Network in the request
+  has then been transferred. `400`, `401` and `404` come from checks made before the commit, and
+  nothing has been transferred. A failure while the transfer is being written is rolled back as
+  well, and answers `500`. That is as far as the guarantee goes: an error can still be raised after
+  the commit, also as `500`, and the transfer then stands. A `500` does not say which of the two it
+  was, and neither does the Network's owner read afterwards, because the new owner may have
+  transferred the Network back. Sending the request again after a `500` is a new transfer. See
+  "Transferring a network" and "Not covered" under
+  [Putting an item into a folder](#putting-an-item-into-a-folder).
+
+  `newOwner` must be the id of a live account. An id that is not an account, or an account that has
+  been deleted, answers `404`. The account cannot be deleted while a transfer to it is running: a
+  request to delete it waits for the transfer, and is then refused because the user owns a Network.
+
+  The tasks that re-index the Networks and the Shortcuts are stored in the same transaction, so a
+  task that cannot be stored is a failure before the commit like any other. The search index is
+  updated after `204`, by those tasks.
 
   Only the owner of a Network can transfer it, and only to another user. A request whose `newOwner`
   is the caller answers `400` and changes nothing

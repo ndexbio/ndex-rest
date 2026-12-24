@@ -48,95 +48,34 @@ public class TestPostgresShortcutDAO {
         return conn;
     }
 
-    // ── a shortcut that must be created somewhere: its folder if writable, else the top level (#235) ──
+    // ── creating a shortcut ──
     //
-    // Transferring a network leaves the old owner a shortcut where the network was. The transfer is
-    // already committed when the shortcut is written, so the folder is checked again in the shortcut's
-    // own transaction, and a folder that has been trashed or closed to the owner since means the top
-    // level, not a failure.
+    // Where a shortcut may go is decided by the caller, with lockFolderIfWritable, before this insert.
+    // The DAO used to have a method that did both for the shortcut an ownership transfer leaves
+    // behind (createShortcutWhereWritable, issue #235). That shortcut is now written in the transfer's
+    // own transaction, on the network DAO's connection (issue #236), through the same insert.
 
     private static final UUID FOLDER = UUID.fromString("66666666-6666-6666-6666-666666666666");
     private static final UUID TARGET = UUID.fromString("77777777-7777-7777-7777-777777777777");
 
-    /**
-     * Creates a shortcut for {@link #USER} with {@code preferred} as the folder asked for, on a
-     * connection where the lock on that folder's row finds a live row or does not.
-     *
-     * @param effective what the resolver answers for the folder, or null when it must not be asked
-     * @return the parent the insert was given, and the statements prepared, in order
-     */
-    private static Object[] createWhereWritable(UUID preferred, boolean folderIsLive, Permissions effective,
-            boolean resolverIsAsked) throws Exception {
-        org.easymock.Capture<String> sql = newCapture(org.easymock.CaptureType.ALL);
-        org.easymock.Capture<Object> parent = newCapture(org.easymock.CaptureType.ALL);
+    @Test
+    public void testCreateShortcutIsOneInsertOnTheDaosConnectionAndCommitsNothing() throws Exception {
+        FakeJdbc jdbc = new FakeJdbc();
 
-        ResultSet rs = createNiceMock(ResultSet.class);
-        expect(rs.next()).andReturn(folderIsLive);
-        PreparedStatement pst = createNiceMock(PreparedStatement.class);
-        expect(pst.executeQuery()).andReturn(rs);
-        pst.setObject(eq(8), capture(parent));   // parameter 8 of the insert is the parent
-        expectLastCall().anyTimes();
-        expect(pst.executeUpdate()).andReturn(1).anyTimes();
-        replay(rs, pst);
-        Connection conn = createMock(Connection.class);
-        expect(conn.prepareStatement(capture(sql))).andReturn(pst).anyTimes();
-        replay(conn);
-
-        FilePermissionResolver resolver = createMock(FilePermissionResolver.class);
-        if (resolverIsAsked)
-            expect(resolver.effectiveFolderPermission(FOLDER, USER)).andReturn(effective);
-        replay(resolver);
-
-        PostgresShortcutDAO dao = new PostgresShortcutDAO(conn);
-        dao.setPermissionResolver(resolver);
-        dao.createShortcutWhereWritable(SHORTCUT, USER, preferred, "Handed over", TARGET,
+        new PostgresShortcutDAO(jdbc.connection()).createShortcut(SHORTCUT, USER, FOLDER, "Handed over", TARGET,
                 org.ndexbio.model.object.FileType.NETWORK);
 
-        verify(resolver);
-        return new Object[] { parent.getValue(), sql.getValues() };
-    }
-
-    @SuppressWarnings("unchecked")
-    private static java.util.List<String> statements(Object[] outcome) {
-        return (java.util.List<String>) outcome[1];
-    }
-
-    @Test
-    public void testShortcutGoesIntoAFolderItsOwnerCanStillWriteTo() throws Exception {
-        Object[] outcome = createWhereWritable(FOLDER, true, Permissions.WRITE, true);
-
-        org.junit.Assert.assertEquals(FOLDER, outcome[0]);
-        String first = statements(outcome).get(0).toLowerCase();
-        assertTrue("the live folder row must be locked before the insert: " + first,
-                first.contains("from folder") && first.contains("is_deleted = false") && first.endsWith("for share"));
-        assertTrue(statements(outcome).get(1).startsWith("insert into shortcut"));
-    }
-
-    @Test
-    public void testShortcutGoesToTheTopLevelWhenItsOwnerCanOnlyReadTheFolder() throws Exception {
-        Object[] outcome = createWhereWritable(FOLDER, true, Permissions.READ, true);
-
-        org.junit.Assert.assertNull(outcome[0]);
-        assertTrue("the shortcut must still be created",
-                statements(outcome).stream().anyMatch(q -> q.startsWith("insert into shortcut")));
-    }
-
-    /** With no live folder there is no permission to look up: the resolver is strict and not asked. */
-    @Test
-    public void testShortcutGoesToTheTopLevelWhenTheFolderHasBeenTrashed() throws Exception {
-        Object[] outcome = createWhereWritable(FOLDER, false, null, false);
-
-        org.junit.Assert.assertNull(outcome[0]);
-        assertTrue("the shortcut must still be created",
-                statements(outcome).stream().anyMatch(q -> q.startsWith("insert into shortcut")));
-    }
-
-    @Test
-    public void testShortcutForTheTopLevelLocksNothing() throws Exception {
-        Object[] outcome = createWhereWritable(null, true, null, false);
-
-        org.junit.Assert.assertNull(outcome[0]);
-        org.junit.Assert.assertEquals("only the insert should run", 1, statements(outcome).size());
+        org.junit.Assert.assertEquals(1, jdbc.issued().size());
+        FakeJdbc.Issued insert = jdbc.issued().get(0);
+        assertTrue(insert.sql(), insert.sql().startsWith("insert into shortcut"));
+        assertTrue("a new shortcut is private: " + insert.sql(), insert.sql().contains("'PRIVATE'"));
+        org.junit.Assert.assertEquals(SHORTCUT, insert.binds().get(1));
+        org.junit.Assert.assertEquals("Handed over", insert.binds().get(4));
+        org.junit.Assert.assertEquals("NETWORK", insert.binds().get(5));
+        org.junit.Assert.assertEquals(TARGET, insert.binds().get(6));
+        org.junit.Assert.assertEquals(USER, insert.binds().get(7));
+        org.junit.Assert.assertEquals(FOLDER, insert.binds().get(8));
+        org.junit.Assert.assertEquals("the caller commits", 0, jdbc.commits());
     }
 
     // ── positive: the resolver grants, so the DAO reports readable ──────────────

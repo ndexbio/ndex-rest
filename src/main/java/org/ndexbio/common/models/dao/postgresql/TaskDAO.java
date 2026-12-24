@@ -31,6 +31,7 @@
 package org.ndexbio.common.models.dao.postgresql;
 
 import java.io.IOException;
+import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -125,6 +126,18 @@ public class TaskDAO extends NdexDBDAO {
 
     
 	public UUID createTask(Task newTask) throws ObjectNotFoundException, NdexException, SQLException, JsonProcessingException {
+		return insertTask(db, newTask);
+	}
+
+	/**
+	 * Inserts a task row on {@code db}, in the transaction that is open there, and commits nothing.
+	 *
+	 * <p>It is a static method on a connection so that a request can store the tasks it queues in
+	 * the transaction that makes the change they follow ({@code NetworkDAO.storeTask}, issue #236).
+	 * A task stored through a {@code TaskDAO} of its own is a second transaction: it can fail after
+	 * the change is committed, and the change is then left without its task.</p>
+	 */
+	static UUID insertTask(Connection db, Task newTask) throws ObjectNotFoundException, NdexException, SQLException, JsonProcessingException {
 		
 		if (newTask.getExternalId() == null)
 			newTask.setExternalId(NdexUUIDFactory.INSTANCE.createNewNDExUUID());

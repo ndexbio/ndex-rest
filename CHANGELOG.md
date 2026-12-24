@@ -151,6 +151,42 @@ to do. [#281](https://github.com/ndexbio/ndex-rest/issues/281)
   - `newOwner` is checked once, before any network is looked at, so a request that lists at least
   one network answers `400` whichever networks they are. A request that lists none is refused first,
   and still answers `500`.
+- **`POST /v3/files/sharing/transfer` applies a request as a whole or not at all.** Every network in
+the request is written in one database transaction: its new owner, its move to the top level of the
+new owner's account, the old owner's WRITE permission and the old owner's shortcut. If any of that
+cannot be done for any network in the request, nothing is changed and nothing is re-indexed. `204`
+is answered once that transaction is committed; the guarantee covers a failure before the commit.
+[#236](https://github.com/ndexbio/ndex-rest/issues/236)
+  - **It used to be three commits for each network**, and a request for several networks committed
+  them one network at a time. A failure part way kept what had been committed. A network could be
+  left with its new owner and no shortcut for the old owner, and the request answered with an error,
+  which read as "nothing happened".
+  - **Behavior change: a request naming a network the caller does not own transfers none.** It used
+  to transfer every network listed before that one and then answer `401`. It still answers `401`.
+  The same holds for a network that is in the trash or does not exist.
+  - **Behavior change: a network named twice in `networks` is transferred once**, and the request
+  answers `204`. The second mention used to answer `401`, after the first had been committed.
+  - `newOwner` is now looked up before the networks are. An id that is not an account, or an account
+  that has been deleted, answers `404` as before, and now does so even when the request also names a
+  network that is not the caller's.
+  - Where the old owner's shortcut goes is unchanged: the folder the network was in when they can
+  write to it, and the top level of their account otherwise. It is now decided in the same
+  transaction as the transfer.
+  - **The tasks that re-index the networks and the shortcuts are stored in that transaction too.**
+  They used to be stored after the commit, each on its own connection. If one could not be stored,
+  the request answered `500` for a transfer that had been committed, the networks stayed marked
+  incomplete with nothing queued to complete them, and a retry answered `401`. A task that cannot be
+  stored now rolls the transfer back, so nothing of it is left behind. The search index itself is
+  still updated after the commit, by those tasks.
+  - **The new owner's account cannot be deleted while a transfer to it is running.** The transfer
+  locks the account's row before anything else, and checks there that the account is live. An
+  account deleted first answers `404`.
+- **Deleting an account waits for a transfer of ownership to that account.**
+`DELETE /v2/user/{userid}` and `DELETE /user` lock the account's row before they check that the user
+owns no network. A delete sent while a network is being transferred to the user waits for the
+transfer and is then refused with "Cannot orphan networks", as any delete of a user who owns a
+network is. Without the lock both requests could answer `204` and leave the network owned by a
+deleted account. [#236](https://github.com/ndexbio/ndex-rest/issues/236)
 - **Operators:** `schema_update_3.0.5_to_3.1.0.sql` adds a `trashed_at` column to `core.folder`,
 `core.network` and `core.shortcut`, with indexes and check constraints, and fills `trashed_at` for
 what is already in the trash. No existing column is changed.

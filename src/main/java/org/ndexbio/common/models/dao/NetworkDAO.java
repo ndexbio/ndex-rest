@@ -14,6 +14,8 @@ import org.ndexbio.model.object.Permissions;
 import org.ndexbio.model.object.ProvenanceEntity;
 import org.ndexbio.model.object.FileItemSummary;
 import org.ndexbio.model.object.NdexObjectUpdateStatus;
+import org.ndexbio.model.object.Task;
+import org.ndexbio.model.object.User;
 import org.ndexbio.model.object.network.NetworkIndexLevel;
 import org.ndexbio.model.object.network.NetworkSummary;
 import org.ndexbio.model.object.network.NetworkSummaryFormat;
@@ -146,6 +148,66 @@ public interface NetworkDAO extends AutoCloseable {
      * @return false if the folder does not exist, is in the trash, or the user may not write into it
      */
     boolean lockFolderIfWritable(UUID folderId, UUID userId) throws SQLException;
+
+    /**
+     * Hands one live network that {@code currentOwnerId} owns over to {@code newOwner}, in this DAO's
+     * transaction, and commits nothing (issue #236). In that one transaction it
+     *
+     * <ul>
+     * <li>makes {@code newOwner} the owner and moves the network to the top level of their account;</li>
+     * <li>removes any permission {@code newOwner} held on the network, and gives the old owner WRITE
+     *     on it;</li>
+     * <li>creates the old owner's shortcut to the network, with the id {@code shortcutId}, in
+     *     {@code shortcutParent}.</li>
+     * </ul>
+     *
+     * <p>A request that transfers several networks calls this once for each on the same DAO and
+     * commits once after the last, so that the request applies as a whole or not at all. The
+     * network's owner used to be committed on its own, by {@link #grantPrivilegeToUser}, before its
+     * folder was cleared, and the shortcut was written on another connection after that; a failure
+     * in between left a network transferred with no shortcut.</p>
+     *
+     * <p>Ownership and "not in the trash" are conditions of the update itself, as in
+     * {@code FolderDAO.moveItem}, so the network cannot change hands or be trashed between a check
+     * and this write.</p>
+     *
+     * <p>It checks nothing about {@code shortcutParent}. The caller must have called
+     * {@link #lockFolderIfWritable} on it, in this transaction and before the first write, and pass
+     * null for the top level of the old owner's account when that answered false.</p>
+     *
+     * @param newOwner the user who becomes the owner; their id and user name are written
+     * @return what the caller needs to re-index the network and the shortcut after the commit, or
+     *         null if nothing was changed: {@code currentOwnerId} owns no live network with that id.
+     *         That is one answer for an id that is not in use, a network in the trash and a network
+     *         that belongs to someone else.
+     */
+    TransferredNetwork transferNetwork(UUID networkId, UUID currentOwnerId, User newOwner, UUID shortcutId,
+            UUID shortcutParent) throws SQLException;
+
+    /**
+     * Establishes, inside this DAO's transaction, that {@code userId} is the id of a live account,
+     * and keeps that account from being deleted until the transaction ends.
+     *
+     * <p>A request that gives a user something calls this before its first write, and before
+     * {@link #lockFolderIfWritable}. A look-up made beforehand on another connection is an answer
+     * at one moment: the account can be deleted after it, and the transfer then leaves a network
+     * owned by a deleted account. {@code UserDAO.deleteUserById} takes a conflicting lock on the
+     * same row before it looks for networks the user owns; see {@code UserDAO.lockLiveUser}.</p>
+     *
+     * @return the account's user name, or null if {@code userId} is not the id of a live account
+     */
+    String lockLiveUser(UUID userId) throws SQLException;
+
+    /**
+     * Stores a task in this DAO's transaction and commits nothing, so that the work a request
+     * queues is committed with the change it follows, or not at all (issue #236).
+     *
+     * <p>The caller hands the task to the in-memory queue once the transaction is committed, with
+     * {@code NdexServerQueue.addSystemTaskToQueue}. {@code NdexServerQueue.addSystemTask} stores the
+     * task on a connection of its own, after the change has been committed: if that insert fails,
+     * the change stands and nothing is left to say that the work is owed.</p>
+     */
+    void storeTask(Task task) throws SQLException, NdexException, JsonProcessingException;
     
     UUID getNetworkFolder(UUID networkId) throws SQLException;
 

@@ -26,8 +26,9 @@ import org.ndexbio.model.object.network.VisibilityType;
  *
  * <p><b>DAO lifecycle:</b> every method opens the DAOs it needs, commits each one it wrote to, and
  * closes them before returning. Because {@code getXDAO()} hands back a fresh connection at
- * {@code autoCommit=false}, a method touching more than one DAO is <em>not</em> atomic across them —
- * the same trade-off {@code FileServiceV3.transferNetworksOwnership} already makes. Solr index
+ * {@code autoCommit=false}, a method touching more than one DAO is <em>not</em> atomic across them.
+ * {@code FileServiceV3.transferNetworksOwnership} made the same trade-off until issue #236, and now
+ * writes through one DAO. Solr index
  * bookkeeping stays with the caller, since {@code createFileIndex}/{@code deleteFileIndex} are
  * {@code protected} on {@code NdexService}.
  */

@@ -74,6 +74,7 @@ import org.ndexbio.rest.filters.BasicAuthenticationFilter;
 import org.ndexbio.security.GoogleOpenIDAuthenticator;
 import org.ndexbio.security.OAuthAuthenticator;
 import org.ndexbio.task.NdexServerQueue;
+import org.ndexbio.task.NdexSystemTask;
 import org.ndexbio.task.SolrTaskDeleteFile;
 import org.ndexbio.task.SolrTaskDeleteFiles;
 import org.ndexbio.task.SolrTaskRebuildFileIdx;
@@ -328,6 +329,40 @@ public abstract class NdexService
 							 FileType fileType, boolean createOnly, boolean ignoreCxFiles) throws SQLException, NdexException, IOException {
 		NdexServerQueue.INSTANCE.addSystemTask(new SolrTaskRebuildFileIdx(
 				fileId, userId, username, visibility, fileType, createOnly, ignoreCxFiles));
+	}
+
+	/**
+	 * The task {@link #createFileIndex} queues for a file, built but neither stored nor queued.
+	 *
+	 * <p>{@code createFileIndex} stores its task on a connection of its own, after the request's
+	 * change has been committed. If that insert fails the change stands, the request answers with an
+	 * error, and nothing records that the file still has to be indexed. A request that must not be
+	 * left like that builds its tasks with this, stores them in the transaction that makes the change
+	 * ({@code NetworkDAO.storeTask}), and hands them over with {@link #queueStoredTasks} after the
+	 * commit (issue #236).</p>
+	 */
+	protected NdexSystemTask newFileIndexTask(UUID fileId, User user, VisibilityType visibility,
+			FileType fileType, boolean createOnly, boolean ignoreCxFiles) {
+		return new SolrTaskRebuildFileIdx(fileId, user.getExternalId(), user.getUserName(), visibility, fileType,
+				createOnly, ignoreCxFiles);
+	}
+
+	/**
+	 * Hands tasks whose rows are already committed to the in-memory queue the task runner reads.
+	 *
+	 * <p>Call it only after the commit: the runner looks the task's row up by its id. Each task is
+	 * handed over on its own. One that cannot be queued is logged and does not keep the others from
+	 * being queued, and it does not fail the request, whose change is committed by then. Its row
+	 * stays in the task table with the status QUEUED.</p>
+	 */
+	protected void queueStoredTasks(List<? extends NdexSystemTask> tasks) {
+		for (NdexSystemTask task : tasks) {
+			try {
+				NdexServerQueue.INSTANCE.addSystemTaskToQueue(task);
+			} catch (RuntimeException e) {
+				logger.error("Task {} is stored but could not be handed to the task queue", task.getTaskId(), e);
+			}
+		}
 	}
 	/**
 	 * Queues a search re-index for each file a trash operation brought back to life. Each document is

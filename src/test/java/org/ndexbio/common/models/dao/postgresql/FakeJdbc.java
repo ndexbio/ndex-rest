@@ -48,6 +48,7 @@ final class FakeJdbc {
 
 	private final List<Rule> rules = new ArrayList<>();
 	private final List<Issued> issued = new ArrayList<>();
+	private int commits;
 
 	/**
 	 * Queries whose SQL contains every one of {@code fragments} return {@code rows}. The first
@@ -81,6 +82,11 @@ final class FakeJdbc {
 		return matches;
 	}
 
+	/** How many times the DAO committed the connection. */
+	int commits() {
+		return commits;
+	}
+
 	/** Position of the first statement containing every fragment, or -1. */
 	int indexOf(String... fragments) {
 		for (int i = 0; i < issued.size(); i++) {
@@ -95,6 +101,9 @@ final class FakeJdbc {
 			switch (m.getName()) {
 				case "prepareStatement":
 					return statement((String) args[0]);
+				case "commit":
+					commits++;
+					return null;
 				case "createArrayOf":
 					Object[] elements = (Object[]) args[1];
 					return proxy(Array.class, (p2, m2, a2) ->

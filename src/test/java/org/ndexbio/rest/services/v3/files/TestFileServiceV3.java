@@ -12,12 +12,14 @@ import jakarta.ws.rs.core.Response.Status;
 import java.io.IOException;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.UUID;
 import java.util.Map;
 import java.util.HashMap;
 import org.easymock.EasyMock;
-import org.ndexbio.common.models.dao.postgresql.UserDAO;
+import org.easymock.Capture;
+import org.easymock.CaptureType;
 import org.ndexbio.model.exceptions.NdexException;
 import org.ndexbio.model.exceptions.ObjectNotFoundException;
 import org.ndexbio.model.object.network.VisibilityType;
@@ -40,6 +42,7 @@ import org.ndexbio.common.models.dao.DeletedFileIds;
 import org.ndexbio.common.models.dao.FileDAO;
 import org.ndexbio.common.models.dao.PurgeResult;
 import org.ndexbio.common.models.dao.RestoredFile;
+import org.ndexbio.common.models.dao.TransferredNetwork;
 import org.ndexbio.common.models.dao.TrashDAO;
 import org.ndexbio.common.models.dao.FolderDAO;
 import org.ndexbio.model.errorcodes.NDExError;
@@ -51,13 +54,17 @@ import org.ndexbio.model.object.User;
 import org.ndexbio.rest.exceptions.mappers.BadRequestExceptionMapper;
 import org.ndexbio.rest.exceptions.mappers.DefaultExceptionMapper;
 import org.ndexbio.rest.exceptions.mappers.ObjectNotFoundExceptionMapper;
+import org.ndexbio.rest.exceptions.mappers.SQLExceptionMapper;
 import org.ndexbio.rest.exceptions.mappers.UnauthorizedOperationExceptionMapper;
 import jakarta.ws.rs.core.MediaType;
 import org.ndexbio.model.object.CopyRequest;
 import org.ndexbio.model.object.SharingMemberRequest;
 import org.ndexbio.model.object.Permissions;
 import org.ndexbio.model.object.SharingSimpleRequest;
+import org.ndexbio.model.object.Task;
+import org.ndexbio.model.object.TaskType;
 import org.ndexbio.model.object.TransferOwnershipRequest;
+import org.ndexbio.task.NdexSystemTask;
 import org.ndexbio.common.models.dao.NetworkDAO;
 import org.ndexbio.common.models.dao.ShortcutDAO;
 import org.ndexbio.model.object.NdexObjectUpdateStatus;
@@ -71,6 +78,8 @@ public class TestFileServiceV3 {
 	
     /** What the service asked to have indexed, as "id|ownerId|ownerName|visibility|type". */
     private static final List<String> indexed = new ArrayList<>();
+    /** The ids of the tasks handed to the queue by queueStoredTasks, in order. */
+    private static final List<UUID> queuedTaskIds = new ArrayList<>();
 
     private Dispatcher dispatcher;
 	private HttpServletRequest mockHttpServletRequest;
@@ -1170,174 +1179,365 @@ public class TestFileServiceV3 {
 	    assertEquals(Status.INTERNAL_SERVER_ERROR.getStatusCode(), response.getStatus());
 	}
 
-	@Test
-	public void testTransferNetworksOwnershipSuccess() throws Exception {
-	    UUID userID = UUID.randomUUID();
-	    User fakeUser = new User();
-	    fakeUser.setExternalId(userID);
-
-	    expect(mockHttpServletRequest.getAttribute("User")).andReturn(fakeUser).anyTimes();
-	    replay(mockHttpServletRequest);
-
-	    UUID networkId = UUID.randomUUID();
-	    UUID newOwnerId = UUID.randomUUID();
-	    UUID parentId = UUID.randomUUID();
-	    String networkName = "Test Network";
-		User newFakeUser = new User();
-		newFakeUser.setExternalId(newOwnerId);
-
-	    TransferOwnershipRequest request = new TransferOwnershipRequest();
-	    List<UUID> networks = new ArrayList<>();
-	    networks.add(networkId);
-	    request.setNetworks(networks);
-	    request.setNewOwner(newOwnerId);
-
-	    ObjectMapper mapper = new ObjectMapper();
-	    byte[] json = mapper.writeValueAsBytes(request);
-
-	    // Mock NetworkDAO
-	    NetworkDAO mockNetworkDAO = createMock(NetworkDAO.class);
-	    expect(mockNetworkDAO.isAdmin(networkId, userID)).andReturn(true);
-	    expect(mockNetworkDAO.getNetworkFolder(networkId)).andReturn(parentId);
-	    expect(mockNetworkDAO.getNetworkName(networkId)).andReturn(networkName);
-	    expect(mockNetworkDAO.grantPrivilegeToUser(networkId, newOwnerId, Permissions.ADMIN)).andReturn(1);
-	    mockNetworkDAO.setNetworkFolder(networkId, null);
-	    EasyMock.expectLastCall();
-	    mockNetworkDAO.commit();
-	    EasyMock.expectLastCall();
-		expect(mockNetworkDAO.getNetworkVisibility(networkId)).andReturn(VisibilityType.PRIVATE);
-	    mockNetworkDAO.close();
-	    EasyMock.expectLastCall();
-	    replay(mockNetworkDAO);
-
-	    // Mock ShortcutDAO
-	    ShortcutDAO mockShortcutDAO = createMock(ShortcutDAO.class);
-	    expect(mockShortcutDAO.createShortcutWhereWritable(
-	        EasyMock.anyObject(UUID.class),
-	        EasyMock.eq(userID),
-	        EasyMock.eq(parentId),
-	        EasyMock.eq(networkName),
-	        EasyMock.eq(networkId),
-	        EasyMock.eq(FileType.NETWORK)
-	    )).andReturn(new NdexObjectUpdateStatus());
-	    mockShortcutDAO.commit();
-	    EasyMock.expectLastCall();
-		expect(mockShortcutDAO.getShortcutVisibility(EasyMock.anyObject(UUID.class))).andReturn(VisibilityType.PRIVATE);
-	    mockShortcutDAO.close();
-	    EasyMock.expectLastCall();
-	    replay(mockShortcutDAO);
-		UserDAO mockUserDAO = createMock(UserDAO.class);
-		expect(mockUserDAO.getUserById(newOwnerId, false, false)).andReturn(newFakeUser);
-		mockUserDAO.close();
-		EasyMock.expectLastCall();
-		replay(mockUserDAO);
-
-	    // Mock DAOFactory
-	    DAOFactory mockDAOFactory = createMock(DAOFactory.class);
-	    expect(mockDAOFactory.getNetworkDAO()).andReturn(mockNetworkDAO);
-	    expect(mockDAOFactory.getShortcutDAO()).andReturn(mockShortcutDAO);
-		expect(mockDAOFactory.getUserDAO()).andReturn(mockUserDAO);
-	    replay(mockDAOFactory);
-
-	    Configuration.getInstance().setDAOFactory(mockDAOFactory);
-
-	    MockHttpRequest httpRequest = MockHttpRequest.post("/v3/files/sharing/transfer")
-	        .content(json)
-	        .contentType(MediaType.APPLICATION_JSON);
-
-	    dispatcher.invoke(httpRequest, response);
-		System.out.println("Response body: " + new String(response.getOutput()));
-	    assertEquals(Status.NO_CONTENT.getStatusCode(), response.getStatus());
-	}
-
-	// ── Where the old owner's shortcut goes (issue #235) ────────────────────────────────────────
+	// ── POST /v3/files/sharing/transfer is one transaction (issue #236) ─────────────────────────
 	//
-	// A network stays in a shared folder after its owner loses WRITE there. Transferring it leaves
-	// the old owner a shortcut, and a shortcut is a new item: it may go into that folder only if the
-	// old owner can write to it. ShortcutDAO.createShortcutWhereWritable decides that in the
-	// transaction that writes the shortcut, and TestPostgresShortcutDAO covers each answer. The
-	// service only has to pass on the folder the network was in, without deciding on its own.
+	// The route used to commit three times for each network: the new owner, then the network's
+	// folder, then the old owner's shortcut on a second connection. A failure in between left a
+	// network transferred with no shortcut, and a request for several networks stopped after some
+	// of them. It now writes every network through one NetworkDAO and commits once.
+	//
+	// The NetworkDAO mocks below are strict: the calls must come in the order written. The factory
+	// hands out that one DAO and nothing else, so asking for a second DAO fails the request.
+
+	private static final UUID T_CALLER = UUID.fromString("aaaaaaaa-0000-0000-0000-000000000001");
+	private static final UUID T_NEW_OWNER = UUID.fromString("bbbbbbbb-0000-0000-0000-000000000002");
+	/** Two networks, in the order the route takes them: java.util.UUID.compareTo. */
+	private static final UUID T_NET_1 = UUID.fromString("11111111-0000-0000-0000-000000000001");
+	private static final UUID T_NET_2 = UUID.fromString("22222222-0000-0000-0000-000000000002");
+	private static final UUID T_FOLDER = UUID.fromString("eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee");
+
+	private static final TransferredNetwork T_DONE =
+			new TransferredNetwork(VisibilityType.PUBLIC, VisibilityType.PRIVATE);
 
 	/**
-	 * Drives POST /v3/files/sharing/transfer for one network sitting in {@code networkFolder} and
-	 * checks that the old owner's shortcut is asked for in that folder. The DAO factory hands out no
-	 * folder DAO, so a check of the folder made by the service itself would fail the request.
-	 *
-	 * @param networkFolder the folder the network is in, or null for the top level
+	 * A NetworkDAO whose first call is the lock on the new owner's account. The account is locked
+	 * in the transaction that makes the transfer, and before anything else in it: looked up on
+	 * another connection, it could be deleted while the transfer waits for a folder.
 	 */
-	private void invokeTransferOfNetworkIn(UUID networkFolder) throws Exception {
-		UUID userID = UUID.randomUUID();
-		User oldOwner = new User();
-		oldOwner.setExternalId(userID);
-		expect(mockHttpServletRequest.getAttribute("User")).andReturn(oldOwner).anyTimes();
-		replay(mockHttpServletRequest);
+	private static NetworkDAO transferDao() throws Exception {
+		NetworkDAO networkDAO = EasyMock.createStrictMock(NetworkDAO.class);
+		expect(networkDAO.lockLiveUser(T_NEW_OWNER)).andReturn("bob");
+		return networkDAO;
+	}
 
-		UUID networkId = UUID.randomUUID();
-		UUID newOwnerId = UUID.randomUUID();
-		User newOwner = new User();
-		newOwner.setExternalId(newOwnerId);
+	/** The early check of one network: it is the caller's, and it sits in {@code folder}. */
+	private static void expectOwnedIn(NetworkDAO networkDAO, UUID network, UUID folder) throws Exception {
+		expect(networkDAO.isAdmin(network, T_CALLER)).andReturn(true);
+		expect(networkDAO.getNetworkFolder(network)).andReturn(folder);
+	}
 
-		NetworkDAO networkDAO = createMock(NetworkDAO.class);
-		expect(networkDAO.isAdmin(networkId, userID)).andReturn(true);
-		expect(networkDAO.getNetworkFolder(networkId)).andReturn(networkFolder);
-		expect(networkDAO.getNetworkName(networkId)).andReturn("Handed over");
-		expect(networkDAO.grantPrivilegeToUser(networkId, newOwnerId, Permissions.ADMIN)).andReturn(1);
-		networkDAO.setNetworkFolder(networkId, null);
-		expectLastCall();
+	/**
+	 * How a transfer that goes through ends: the index tasks of every network, two for each, are
+	 * stored through the same DAO, then comes the one commit, and only then is a task handed to the
+	 * queue.
+	 *
+	 * @return the task rows that were stored
+	 */
+	private static Capture<Task> expectTasksStoredThenCommit(NetworkDAO networkDAO, int networks) throws Exception {
+		Capture<Task> stored = EasyMock.newCapture(CaptureType.ALL);
+		networkDAO.storeTask(EasyMock.capture(stored));
+		expectLastCall().times(2 * networks);
 		networkDAO.commit();
-		expectLastCall();
-		expect(networkDAO.getNetworkVisibility(networkId)).andReturn(VisibilityType.PRIVATE);
+		expectLastCall().andAnswer(() -> {
+			assertTrue("no task may reach the queue before the commit", indexed.isEmpty());
+			return null;
+		});
 		networkDAO.close();
 		expectLastCall();
-		replay(networkDAO);
+		return stored;
+	}
 
-		ShortcutDAO shortcutDAO = createMock(ShortcutDAO.class);
-		expect(shortcutDAO.createShortcutWhereWritable(EasyMock.anyObject(UUID.class), EasyMock.eq(userID),
-				networkFolder == null ? EasyMock.<UUID>isNull() : EasyMock.eq(networkFolder),
-				EasyMock.eq("Handed over"), EasyMock.eq(networkId), EasyMock.eq(FileType.NETWORK)))
-				.andReturn(new NdexObjectUpdateStatus());
-		shortcutDAO.commit();
-		expectLastCall();
-		expect(shortcutDAO.getShortcutVisibility(EasyMock.anyObject(UUID.class))).andReturn(VisibilityType.PRIVATE);
-		shortcutDAO.close();
-		expectLastCall();
-		replay(shortcutDAO);
-
-		UserDAO userDAO = createMock(UserDAO.class);
-		expect(userDAO.getUserById(newOwnerId, false, false)).andReturn(newOwner);
-		userDAO.close();
-		expectLastCall();
-		replay(userDAO);
+	/** Signs the caller in and installs a DAO factory that hands out {@code networkDAO} only. */
+	private DAOFactory transferFactory(NetworkDAO networkDAO) throws Exception {
+		User caller = new User();
+		caller.setExternalId(T_CALLER);
+		caller.setUserName("alice");
+		expect(mockHttpServletRequest.getAttribute("User")).andReturn(caller).anyTimes();
+		replay(mockHttpServletRequest);
 
 		DAOFactory daoFactory = createMock(DAOFactory.class);
 		expect(daoFactory.getNetworkDAO()).andReturn(networkDAO);
-		expect(daoFactory.getShortcutDAO()).andReturn(shortcutDAO);
-		expect(daoFactory.getUserDAO()).andReturn(userDAO);
 		replay(daoFactory);
 		Configuration.getInstance().setDAOFactory(daoFactory);
+		indexed.clear();
+		queuedTaskIds.clear();
+		return daoFactory;
+	}
 
+	private void postTransfer(UUID... networks) throws Exception {
 		TransferOwnershipRequest request = new TransferOwnershipRequest();
-		request.setNetworks(List.of(networkId));
-		request.setNewOwner(newOwnerId);
-
+		request.setNetworks(Arrays.asList(networks));
+		request.setNewOwner(T_NEW_OWNER);
 		dispatcher.invoke(MockHttpRequest.post("/v3/files/sharing/transfer")
 				.content(new ObjectMapper().writeValueAsBytes(request))
 				.contentType(MediaType.APPLICATION_JSON), response);
+	}
+
+	/** Matches the new owner as the route builds it: the id from the request, the name read under the lock. */
+	private static User theNewOwner() {
+		EasyMock.reportMatcher(new org.easymock.IArgumentMatcher() {
+			@Override
+			public boolean matches(Object argument) {
+				return argument instanceof User && T_NEW_OWNER.equals(((User) argument).getExternalId())
+						&& "bob".equals(((User) argument).getUserName());
+			}
+
+			@Override
+			public void appendTo(StringBuffer buffer) {
+				buffer.append("the new owner");
+			}
+		});
+		return null;
+	}
+
+	@Test
+	public void testTransfer_oneNetwork_isWrittenThroughOneDaoAndCommittedOnce() throws Exception {
+		Capture<UUID> shortcut = EasyMock.newCapture();
+		NetworkDAO networkDAO = transferDao();
+		expectOwnedIn(networkDAO, T_NET_1, T_FOLDER);
+		expect(networkDAO.lockFolderIfWritable(T_FOLDER, T_CALLER)).andReturn(true);
+		expect(networkDAO.transferNetwork(EasyMock.eq(T_NET_1), EasyMock.eq(T_CALLER), theNewOwner(),
+				EasyMock.capture(shortcut), EasyMock.eq(T_FOLDER))).andReturn(T_DONE);
+		Capture<Task> stored = expectTasksStoredThenCommit(networkDAO, 1);
+		replay(networkDAO);
+		DAOFactory daoFactory = transferFactory(networkDAO);
+
+		postTransfer(T_NET_1);
 
 		assertEquals(new String(response.getOutput()), Status.NO_CONTENT.getStatusCode(), response.getStatus());
-		verify(networkDAO, shortcutDAO, userDAO, daoFactory);
+		verify(networkDAO, daoFactory);
+		// The network as its new owner's, the shortcut as the old owner's.
+		assertEquals(List.of(
+				T_NET_1 + "|" + T_NEW_OWNER + "|bob|PUBLIC|NETWORK",
+				shortcut.getValue() + "|" + T_CALLER + "|alice|PRIVATE|SHORTCUT"), indexed);
+		// The tasks handed to the queue are the ones whose rows the transaction stored.
+		List<UUID> storedIds = new ArrayList<>();
+		for (Task task : stored.getValues()) {
+			storedIds.add(task.getExternalId());
+		}
+		assertEquals(storedIds, queuedTaskIds);
 	}
 
-	private static final UUID SHARED_FOLDER = UUID.fromString("eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee");
+	// The old owner's shortcut is a new item. It goes into the folder the network was in only if the
+	// old owner may still write there, and to the top level of their account otherwise (issue #235).
+	// NetworkDAO.lockFolderIfWritable answers that under a lock on the folder's row, and
+	// TestPostgresNetworkDAO covers each of its answers; the route only has to act on the answer.
 
 	@Test
-	public void testTransfer_networkInAFolder_shortcutIsAskedForInThatFolder() throws Exception {
-		invokeTransferOfNetworkIn(SHARED_FOLDER);
+	public void testTransfer_aFolderTheOldOwnerCanNoLongerWriteTo_putsTheShortcutAtTheTopLevel() throws Exception {
+		NetworkDAO networkDAO = transferDao();
+		expectOwnedIn(networkDAO, T_NET_1, T_FOLDER);
+		expect(networkDAO.lockFolderIfWritable(T_FOLDER, T_CALLER)).andReturn(false);
+		expect(networkDAO.transferNetwork(EasyMock.eq(T_NET_1), EasyMock.eq(T_CALLER), theNewOwner(),
+				EasyMock.anyObject(UUID.class), EasyMock.<UUID>isNull())).andReturn(T_DONE);
+		expectTasksStoredThenCommit(networkDAO, 1);
+		replay(networkDAO);
+		DAOFactory daoFactory = transferFactory(networkDAO);
+
+		postTransfer(T_NET_1);
+
+		// A folder that is refused is not a reason to refuse the transfer.
+		assertEquals(new String(response.getOutput()), Status.NO_CONTENT.getStatusCode(), response.getStatus());
+		verify(networkDAO, daoFactory);
 	}
 
 	@Test
-	public void testTransfer_networkAtTheTopLevel_shortcutIsAskedForAtTheTopLevel() throws Exception {
-		invokeTransferOfNetworkIn(null);
+	public void testTransfer_aNetworkAtTheTopLevel_locksNoFolder() throws Exception {
+		NetworkDAO networkDAO = transferDao();
+		expectOwnedIn(networkDAO, T_NET_1, null);
+		expect(networkDAO.transferNetwork(EasyMock.eq(T_NET_1), EasyMock.eq(T_CALLER), theNewOwner(),
+				EasyMock.anyObject(UUID.class), EasyMock.<UUID>isNull())).andReturn(T_DONE);
+		expectTasksStoredThenCommit(networkDAO, 1);
+		replay(networkDAO);
+		DAOFactory daoFactory = transferFactory(networkDAO);
+
+		postTransfer(T_NET_1);
+
+		assertEquals(new String(response.getOutput()), Status.NO_CONTENT.getStatusCode(), response.getStatus());
+		verify(networkDAO, daoFactory);
+	}
+
+	/**
+	 * Every folder is locked before the first write, which is the order a folder delete takes its
+	 * locks in, and in PostgreSQL's order of uuid values, which is the order a forced delete locks
+	 * the folders it covers in. java.util.UUID.compareTo would put the first folder here before the
+	 * second, because its first half is negative as a signed number; PostgreSQL puts it after.
+	 */
+	@Test
+	public void testTransfer_severalNetworks_locksEveryFolderFirstInPostgresOrder() throws Exception {
+		UUID sortsLastInPostgres = UUID.fromString("f0000000-0000-0000-0000-000000000001");
+		UUID sortsFirstInPostgres = UUID.fromString("10000000-0000-0000-0000-000000000002");
+		assertTrue("the two orders must differ for this test to tell them apart",
+				sortsLastInPostgres.compareTo(sortsFirstInPostgres) < 0);
+
+		NetworkDAO networkDAO = transferDao();
+		expectOwnedIn(networkDAO, T_NET_1, sortsLastInPostgres);
+		expectOwnedIn(networkDAO, T_NET_2, sortsFirstInPostgres);
+		expect(networkDAO.lockFolderIfWritable(sortsFirstInPostgres, T_CALLER)).andReturn(true);
+		expect(networkDAO.lockFolderIfWritable(sortsLastInPostgres, T_CALLER)).andReturn(true);
+		expect(networkDAO.transferNetwork(EasyMock.eq(T_NET_1), EasyMock.eq(T_CALLER), theNewOwner(),
+				EasyMock.anyObject(UUID.class), EasyMock.eq(sortsLastInPostgres))).andReturn(T_DONE);
+		expect(networkDAO.transferNetwork(EasyMock.eq(T_NET_2), EasyMock.eq(T_CALLER), theNewOwner(),
+				EasyMock.anyObject(UUID.class), EasyMock.eq(sortsFirstInPostgres))).andReturn(T_DONE);
+		expectTasksStoredThenCommit(networkDAO, 2);
+		replay(networkDAO);
+		DAOFactory daoFactory = transferFactory(networkDAO);
+
+		// Named in the other order: the route sorts them.
+		postTransfer(T_NET_2, T_NET_1);
+
+		assertEquals(new String(response.getOutput()), Status.NO_CONTENT.getStatusCode(), response.getStatus());
+		verify(networkDAO, daoFactory);
+		assertEquals("both networks and both shortcuts are queued for indexing, after the one commit", 4,
+				indexed.size());
+	}
+
+	@Test
+	public void testTransfer_aNetworkNamedTwice_isTransferredOnce() throws Exception {
+		NetworkDAO networkDAO = transferDao();
+		expectOwnedIn(networkDAO, T_NET_1, null);
+		expect(networkDAO.transferNetwork(EasyMock.eq(T_NET_1), EasyMock.eq(T_CALLER), theNewOwner(),
+				EasyMock.anyObject(UUID.class), EasyMock.<UUID>isNull())).andReturn(T_DONE);
+		expectTasksStoredThenCommit(networkDAO, 1);
+		replay(networkDAO);
+		DAOFactory daoFactory = transferFactory(networkDAO);
+
+		// The second mention used to be refused with 401 after the first had been committed: by
+		// then the caller no longer owned the network.
+		postTransfer(T_NET_1, T_NET_1);
+
+		assertEquals(new String(response.getOutput()), Status.NO_CONTENT.getStatusCode(), response.getStatus());
+		verify(networkDAO, daoFactory);
+		assertEquals("one network and one shortcut", 2, indexed.size());
+	}
+
+	// ── all or nothing ──
+
+	/**
+	 * The request that used to be applied in part: the caller owns the first network and not the
+	 * second. The first was transferred and committed before the second was looked at.
+	 */
+	@Test
+	public void testTransfer_aNetworkThatIsNotTheCallers_isRefusedBeforeAnythingIsWritten() throws Exception {
+		NetworkDAO networkDAO = transferDao();
+		expectOwnedIn(networkDAO, T_NET_1, T_FOLDER);
+		expect(networkDAO.isAdmin(T_NET_2, T_CALLER)).andReturn(false);
+		networkDAO.close();
+		expectLastCall();
+		replay(networkDAO);
+		DAOFactory daoFactory = transferFactory(networkDAO);
+
+		postTransfer(T_NET_1, T_NET_2);
+
+		assertEquals(Status.UNAUTHORIZED.getStatusCode(), response.getStatus());
+		NDExError er = new ObjectMapper().readValue(response.getOutput(), NDExError.class);
+		assertEquals("You are not the owner of network " + T_NET_2, er.getMessage());
+		// No folder lock, no write, no stored task and no commit: the strict mock allows none.
+		verify(networkDAO, daoFactory);
+		assertTrue("nothing may be queued for a refused transfer", indexed.isEmpty());
+	}
+
+	/**
+	 * The early check is an answer at one moment. A network that changes hands or is trashed after it
+	 * is caught by the write, which carries the same condition. By then the first network of the
+	 * request has been written; the request ends without a commit, so that write is not kept.
+	 */
+	@Test
+	public void testTransfer_aNetworkLostBetweenTheCheckAndTheWrite_endsTheRequestWithoutACommit() throws Exception {
+		NetworkDAO networkDAO = transferDao();
+		expectOwnedIn(networkDAO, T_NET_1, T_FOLDER);
+		expectOwnedIn(networkDAO, T_NET_2, T_FOLDER);
+		// Both networks are in the same folder: it is locked once.
+		expect(networkDAO.lockFolderIfWritable(T_FOLDER, T_CALLER)).andReturn(true);
+		expect(networkDAO.transferNetwork(EasyMock.eq(T_NET_1), EasyMock.eq(T_CALLER), theNewOwner(),
+				EasyMock.anyObject(UUID.class), EasyMock.eq(T_FOLDER))).andReturn(T_DONE);
+		expect(networkDAO.transferNetwork(EasyMock.eq(T_NET_2), EasyMock.eq(T_CALLER), theNewOwner(),
+				EasyMock.anyObject(UUID.class), EasyMock.eq(T_FOLDER))).andReturn(null);
+		networkDAO.close();
+		expectLastCall();
+		replay(networkDAO);
+		DAOFactory daoFactory = transferFactory(networkDAO);
+
+		postTransfer(T_NET_1, T_NET_2);
+
+		assertEquals(Status.UNAUTHORIZED.getStatusCode(), response.getStatus());
+		NDExError er = new ObjectMapper().readValue(response.getOutput(), NDExError.class);
+		assertEquals("You are not the owner of network " + T_NET_2, er.getMessage());
+		verify(networkDAO, daoFactory);
+		assertTrue("the first network was not committed, so nothing may be queued for it", indexed.isEmpty());
+	}
+
+	/**
+	 * A write that fails, as an insert of the old owner's shortcut can, ends the request the same
+	 * way. This is the failure that used to leave a network transferred with no shortcut: the owner
+	 * had been committed before the shortcut was written.
+	 */
+	@Test
+	public void testTransfer_aWriteThatFails_endsTheRequestWithoutACommit() throws Exception {
+		dispatcher.getProviderFactory().registerProvider(SQLExceptionMapper.class);
+		NetworkDAO networkDAO = transferDao();
+		expectOwnedIn(networkDAO, T_NET_1, null);
+		expectOwnedIn(networkDAO, T_NET_2, null);
+		expect(networkDAO.transferNetwork(EasyMock.eq(T_NET_1), EasyMock.eq(T_CALLER), theNewOwner(),
+				EasyMock.anyObject(UUID.class), EasyMock.<UUID>isNull())).andReturn(T_DONE);
+		expect(networkDAO.transferNetwork(EasyMock.eq(T_NET_2), EasyMock.eq(T_CALLER), theNewOwner(),
+				EasyMock.anyObject(UUID.class), EasyMock.<UUID>isNull()))
+				.andThrow(new SQLException("the shortcut could not be inserted"));
+		networkDAO.close();
+		expectLastCall();
+		replay(networkDAO);
+		DAOFactory daoFactory = transferFactory(networkDAO);
+
+		postTransfer(T_NET_1, T_NET_2);
+
+		assertEquals(Status.INTERNAL_SERVER_ERROR.getStatusCode(), response.getStatus());
+		verify(networkDAO, daoFactory);
+		assertTrue("nothing may be queued for a transfer that was not committed", indexed.isEmpty());
+	}
+
+	/**
+	 * The index tasks are part of the transaction. They used to be stored after the commit, each on
+	 * a connection of its own: when the first could not be stored, the request answered 500 for a
+	 * transfer that had been committed, the networks stayed marked incomplete with nothing queued to
+	 * complete them, and a retry answered 401 because the caller no longer owned them (found in the
+	 * review of issue #236). A task that cannot be stored now ends the request before the commit.
+	 */
+	@Test
+	public void testTransfer_anIndexTaskThatCannotBeStored_endsTheRequestWithoutACommit() throws Exception {
+		dispatcher.getProviderFactory().registerProvider(SQLExceptionMapper.class);
+		NetworkDAO networkDAO = transferDao();
+		expectOwnedIn(networkDAO, T_NET_1, null);
+		expectOwnedIn(networkDAO, T_NET_2, null);
+		expect(networkDAO.transferNetwork(EasyMock.eq(T_NET_1), EasyMock.eq(T_CALLER), theNewOwner(),
+				EasyMock.anyObject(UUID.class), EasyMock.<UUID>isNull())).andReturn(T_DONE);
+		expect(networkDAO.transferNetwork(EasyMock.eq(T_NET_2), EasyMock.eq(T_CALLER), theNewOwner(),
+				EasyMock.anyObject(UUID.class), EasyMock.<UUID>isNull())).andReturn(T_DONE);
+		networkDAO.storeTask(EasyMock.anyObject(Task.class));
+		expectLastCall().andThrow(new SQLException("the task could not be inserted"));
+		networkDAO.close();
+		expectLastCall();
+		replay(networkDAO);
+		DAOFactory daoFactory = transferFactory(networkDAO);
+
+		postTransfer(T_NET_1, T_NET_2);
+
+		assertEquals(Status.INTERNAL_SERVER_ERROR.getStatusCode(), response.getStatus());
+		// No commit: both networks, already written, go back. The strict mock allows no commit.
+		verify(networkDAO, daoFactory);
+		assertTrue("no task may be queued when one of them could not be stored", indexed.isEmpty());
+	}
+
+	/**
+	 * The new owner must be a live account. An id that is not an account, or an account that has
+	 * been deleted, ends the request at the first statement of its transaction, before a network is
+	 * read. The lock that statement takes is what keeps the account from being deleted while the
+	 * transfer runs; TestUserDAO covers the two statements of that protocol.
+	 */
+	@Test
+	public void testTransfer_toAnAccountThatIsNotLive_readsNoNetwork() throws Exception {
+		dispatcher.getProviderFactory().registerProvider(ObjectNotFoundExceptionMapper.class);
+		NetworkDAO networkDAO = EasyMock.createStrictMock(NetworkDAO.class);
+		expect(networkDAO.lockLiveUser(T_NEW_OWNER)).andReturn(null);
+		networkDAO.close();
+		expectLastCall();
+		replay(networkDAO);
+		DAOFactory daoFactory = transferFactory(networkDAO);
+
+		postTransfer(T_NET_1);
+
+		assertEquals(Status.NOT_FOUND.getStatusCode(), response.getStatus());
+		verify(networkDAO, daoFactory);
+		assertTrue(indexed.isEmpty());
 	}
 
 	// ── A transfer to the caller (issue #281) ───────────────────────────────────────────────────
@@ -1658,6 +1858,40 @@ public class TestFileServiceV3 {
 		@Override
 		protected void deleteFileIndex(UUID folderUUID) throws SQLException, NdexException, IOException {
 
+		}
+
+		/** A task that only says what it would index. Nothing is read from the Solr configuration. */
+		@Override
+		protected NdexSystemTask newFileIndexTask(UUID fileId, User user, VisibilityType visibility,
+				FileType fileType, boolean createOnly, boolean ignoreCxFiles) {
+			return new RecordedIndexTask(fileId + "|" + user.getExternalId() + "|" + user.getUserName() + "|"
+					+ visibility + "|" + fileType);
+		}
+
+		/** No queue in tests; record what was handed over, in the form createFileIndex records it. */
+		@Override
+		protected void queueStoredTasks(List<? extends NdexSystemTask> tasks) {
+			for (NdexSystemTask task : tasks) {
+				indexed.add(((RecordedIndexTask) task).what);
+				queuedTaskIds.add(task.getTaskId());
+			}
+		}
+	}
+
+	private static final class RecordedIndexTask extends NdexSystemTask {
+		private final String what;
+
+		RecordedIndexTask(String what) {
+			this.what = what;
+		}
+
+		@Override
+		public void run() {
+		}
+
+		@Override
+		public TaskType getTaskType() {
+			return TaskType.SYS_SOLR_REBUILD_NETWORK_INDEX;
 		}
 	}
 
