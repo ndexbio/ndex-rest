@@ -446,15 +446,19 @@ public class TestNetworkServiceV3 {
     /** Sends the upload to POST /v3/networks, with the mapper that makes a deployed server answer 500. */
     private void postUploadFailingAt(FailAt failAt, UUID folderId) throws Exception {
         expectUploadFailingAt(failAt, folderId);
-        expect(mockHttpServletRequest.getInputStream()).andReturn(new BodyStream(UPLOAD));
-        replay(mockHttpServletRequest);
-        dispatcher.getProviderFactory().registerProvider(DefaultExceptionMapper.class);
+        // The route closes the stream once it has stored the body. The try closes it as well, for a
+        // run that fails before the route gets that far.
+        try (BodyStream body = new BodyStream(UPLOAD)) {
+            expect(mockHttpServletRequest.getInputStream()).andReturn(body);
+            replay(mockHttpServletRequest);
+            dispatcher.getProviderFactory().registerProvider(DefaultExceptionMapper.class);
 
-        MockHttpRequest request = MockHttpRequest
-                .post("/v3/networks" + (folderId == null ? "" : "?folderId=" + folderId))
-                .content(UPLOAD)
-                .contentType(MediaType.APPLICATION_JSON);
-        dispatcher.invoke(request, response);
+            MockHttpRequest request = MockHttpRequest
+                    .post("/v3/networks" + (folderId == null ? "" : "?folderId=" + folderId))
+                    .content(UPLOAD)
+                    .contentType(MediaType.APPLICATION_JSON);
+            dispatcher.invoke(request, response);
+        }
 
         verify(uploadNetworkDAO, uploadDAOFactory);
         assertEquals(Status.INTERNAL_SERVER_ERROR.getStatusCode(), response.getStatus());
