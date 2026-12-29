@@ -45,6 +45,7 @@ import org.ndexbio.rest.exceptions.mappers.DefaultExceptionMapper;
 import org.ndexbio.rest.exceptions.mappers.DuplicateObjectExceptionMapper;
 import org.ndexbio.rest.exceptions.mappers.ForbiddenExceptionMapper;
 import org.ndexbio.rest.exceptions.mappers.NdexExceptionMapper;
+import org.ndexbio.rest.exceptions.mappers.NotFoundExceptionMapper;
 import org.ndexbio.rest.exceptions.mappers.NotSupportedExceptionMapper;
 import org.ndexbio.rest.exceptions.mappers.ObjectNotFoundExceptionMapper;
 import org.ndexbio.rest.exceptions.mappers.SolrUnavailableExceptionMapper;
@@ -122,6 +123,7 @@ public class NdexRestApi extends Application
         _providers.add(new BadRequestExceptionMapper());
         _providers.add(new SolrUnavailableExceptionMapper());
         _providers.add(new NotSupportedExceptionMapper());
+        _providers.add(new NotFoundExceptionMapper());
         _providers.add(new DefaultExceptionMapper());
         
         _providers.add(new NdexPreZippedInterceptor());
