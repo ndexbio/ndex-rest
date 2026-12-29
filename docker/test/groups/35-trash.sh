@@ -783,4 +783,42 @@ RT_OUT=$(docker exec "${CONTAINER_NAME}" purge-expired-trash.sh 2>&1) \
 echo "${RT_OUT}" | grep -q '"purgedRoots":0[,}]' || api_fail "a second run should purge nothing. Output: ${RT_OUT:0:400}"
 api_pass "a second run finds nothing expired and exits cleanly"
 
+# ══════════════════════════════════════════════════════════════════════════════
+# 9. A shared network in its owner's trash is not listed for the users it was shared with
+# ══════════════════════════════════════════════════════════════════════════════
+step "Trash: a trashed network leaves the v2 list and count of the users it is shared with"
+
+# tr9_count → networkCount of user B
+tr9_count() {
+  curl -s -u "${TR_B}" "${BASE_URL}/v2/user/${TR_UID_B}/networkcount" \
+    | grep -oE '"networkCount":[0-9]+' | cut -d: -f2 || true
+}
+
+# tr9_listed <uuid> → exits 0 when user B's network list has the uuid
+tr9_listed() {
+  curl -s -u "${TR_B}" "${BASE_URL}/v2/user/${TR_UID_B}/networksummary" | grep -q "$1"
+}
+
+TR9_N=$(trash_upload "${TR_A}")
+[[ -n "${TR9_N}" ]] || api_fail "trash 9: could not upload the network"
+trash_ok POST "${TR_A}" "${BASE_URL}/v3/files/sharing/members" \
+  "{\"files\":{\"${TR9_N}\":\"NETWORK\"},\"members\":{\"${TR_UID_B}\":\"READ\"}}"
+TR9_COUNT=$(tr9_count)
+[[ -n "${TR9_COUNT}" ]] || api_fail "trash 9: networkcount has no networkCount"
+tr9_listed "${TR9_N}" || api_fail "trash 9: a shared network is not in the list of the user it is shared with"
+
+CALL_NUM=$((CALL_NUM+1))
+echo "  API call ${CALL_NUM}: DELETE /v3/networks/${TR9_N} — the owner moves it to the trash"
+trash_ok DELETE "${TR_A}" "${BASE_URL}/v3/networks/${TR9_N}"
+tr9_listed "${TR9_N}" && api_fail "REGRESSION: a network in its owner's trash is still listed for the user it was shared with"
+[[ "$(tr9_count)" == "$((TR9_COUNT - 1))" ]] || api_fail "REGRESSION: networkCount still includes a network in its owner's trash"
+api_pass "a trashed network is neither listed nor counted for the user it was shared with"
+
+CALL_NUM=$((CALL_NUM+1))
+echo "  API call ${CALL_NUM}: POST /v3/files/trash/restore — the sharing comes back with the network"
+trash_ok POST "${TR_A}" "${BASE_URL}/v3/files/trash/restore" "{\"networks\":[\"${TR9_N}\"]}"
+tr9_listed "${TR9_N}" || api_fail "trash 9: the restored network is not listed again for the user it is shared with"
+[[ "$(tr9_count)" == "${TR9_COUNT}" ]] || api_fail "trash 9: networkCount does not include the restored network"
+api_pass "restoring the network lists and counts it again"
+
 fi

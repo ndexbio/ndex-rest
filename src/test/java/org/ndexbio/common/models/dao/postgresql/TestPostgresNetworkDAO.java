@@ -717,4 +717,20 @@ public class TestPostgresNetworkDAO {
         assertTrue(delete.binds().get(1) instanceof java.sql.Timestamp);
         assertEquals(NET, delete.binds().get(2));
     }
+
+    @Test
+    public void testMyAccountListAndCountLeaveOutTrashedSharedNetworks() throws Exception {
+        FakeJdbc jdbc = new FakeJdbc().rows("select count(*)", FakeJdbc.row(0));
+        PostgresNetworkDAO dao = new PostgresNetworkDAO(jdbc.connection());
+
+        dao.getNetworkSummariesForMyAccountPage(VIEWER, 0, 10);
+        dao.getNumNetworksForMyAccountPage(VIEWER);
+
+        List<FakeJdbc.Issued> queries = jdbc.issued("user_network_membership un");
+        assertEquals(2, queries.size());
+        for (FakeJdbc.Issued q : queries) {
+            String sharedArm = q.sql().substring(q.sql().indexOf(" union "));
+            assertTrue(sharedArm, sharedArm.contains("is_deleted = false"));
+        }
+    }
 }
