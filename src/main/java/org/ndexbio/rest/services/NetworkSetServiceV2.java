@@ -158,11 +158,12 @@ public class NetworkSetServiceV2 extends NdexService {
 			+ "parented inside it — into the trash, recoverable with POST /v3/files/trash/restore. This is "
 			+ "not merely the removal of a set header. Refused with 403, deleting nothing, while a network "
 			+ "owned by another user is parented inside the folder: only a network's owner can delete it. "
-			+ "Shortcuts to other users' networks do not block the delete.",
+			+ "Shortcuts to other users' networks do not block the delete. Also refused with 403 while a "
+			+ "read-only or locked network is parented inside the folder.",
 			deprecated = true)
 	@ApiResponse(responseCode = "204", description = "The network set was deleted")
 	@ApiResponse(responseCode = "401", description = "Unauthorized — the caller is not the owner of this network set")
-	@ApiResponse(responseCode = "403", description = "A network owned by another user is parented inside the folder")
+	@ApiResponse(responseCode = "403", description = "A network that is owned by another user, read-only or locked is parented inside the folder")
 	@Produces("application/json")
 	public void deleteNetworkSet(@PathParam("networksetid") final String networkSetIdStr) throws Exception {
 

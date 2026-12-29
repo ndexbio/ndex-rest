@@ -302,6 +302,28 @@ public class PostgresFolderDAO extends NdexDBDAO implements FolderDAO {
 	    }
 	}
 
+	private void rejectIfTreeHoldsProtectedNetworks(List<UUID> folderTree)
+	        throws SQLException, ForbiddenOperationException {
+	    String sql = "SELECT n.\"UUID\", n.name, n.readonly FROM network n WHERE n.parent IN ("
+	            + placeholdersFor(folderTree) + ") AND n.is_deleted = false"
+	            + " AND (n.readonly = true OR n.islocked = true) ORDER BY n.name LIMIT 10";
+	    List<String> blocking = new ArrayList<>();
+	    try (PreparedStatement pst = db.prepareStatement(sql)) {
+	        bindIds(pst, 1, folderTree);
+	        try (ResultSet rs = pst.executeQuery()) {
+	            while (rs.next()) {
+	                blocking.add(rs.getString(2) + " (" + rs.getObject(1) + ", "
+	                        + (rs.getBoolean(3) ? "read-only" : "locked") + ")");
+	            }
+	        }
+	    }
+	    if (!blocking.isEmpty()) {
+	        throw new ForbiddenOperationException(
+	                "This folder contains networks that are read-only or locked by another process, "
+	                + "which cannot be deleted: " + String.join(", ", blocking));
+	    }
+	}
+
 	/**
 	 * Moves everything already in the trash out of {@code folderTree}, to its owner's home, where it
 	 * stays trashed. Called before folders are physically removed: a separately trashed subfolder or
@@ -343,6 +365,7 @@ public class PostgresFolderDAO extends NdexDBDAO implements FolderDAO {
 	    if (force) {
 	        folderTree.addAll(getDescendantFolders(folderId));
 	        rejectIfTreeHoldsNetworksOfOtherOwners(folderId, folderTree);
+	        rejectIfTreeHoldsProtectedNetworks(folderTree);
 	    }
 	    String placeholders = placeholdersFor(folderTree);
 	    List<UUID> networkIds = force ? selectChildIdsIn("network", folderTree) : List.of();

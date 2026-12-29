@@ -541,6 +541,41 @@ until curl -s -X POST -u "${TR_B}" -H "Content-Type: application/json" -d "{\"se
 done
 api_pass "restoring the folder restores the collaborator's items and re-indexes them for their owner"
 
+# A read-only network cannot be deleted directly, and one with a DOI is read-only for good, so a forced
+# delete of the folder must not remove either.
+TR5_RO_F=$(trash_mkfolder "${TR_A}" "${TR_TAG}-protected")
+[[ -n "${TR5_RO_F}" ]] || api_fail "trash 5: could not create the folder for the read-only networks"
+TR5_RO_N=$(trash_upload "${TR_A}" "${TR5_RO_F}")
+TR5_DOI_N=$(trash_upload "${TR_A}" "${TR5_RO_F}")
+[[ -n "${TR5_RO_N}" && -n "${TR5_DOI_N}" ]] || api_fail "trash 5: could not upload the networks to protect"
+
+trash5_expect_refused() {
+  local query http
+  for query in "force=true" "force=true&permanent=true"; do
+    CALL_NUM=$((CALL_NUM+1))
+    echo "  API call ${CALL_NUM}: DELETE /v3/files/folders/${TR5_RO_F}?${query} — holds $1, expect 403"
+    http=$(trash_http DELETE "${TR_A}" "${BASE_URL}/v3/files/folders/${TR5_RO_F}?${query}")
+    [[ "${http}" == "403" ]] \
+      || api_fail "REGRESSION: a forced delete (${query}) of a folder holding $1 → HTTP ${http} (expected 403)"
+    trash_expect_state folder  "${TR5_RO_F}"  live "trash 5: a refused delete (${query}) must change nothing"
+    trash_expect_state network "${TR5_RO_N}"  live "trash 5: a refused delete (${query}) must change nothing"
+    trash_expect_state network "${TR5_DOI_N}" live "trash 5: a refused delete (${query}) must change nothing"
+  done
+}
+
+trash_ok PUT "${TR_A}" "${BASE_URL}/v2/network/${TR5_RO_N}/systemproperty" '{"readOnly":true}'
+trash5_expect_refused "a read-only network"
+trash_ok PUT "${TR_A}" "${BASE_URL}/v2/network/${TR5_RO_N}/systemproperty" '{"readOnly":false}'
+
+psql_ndex "UPDATE network SET readonly = true, ndexdoi = '10.18119/ndex-it-245' WHERE \\\"UUID\\\" = '${TR5_DOI_N}'" >/dev/null
+trash5_expect_refused "a network with a DOI"
+psql_ndex "UPDATE network SET readonly = false, ndexdoi = NULL WHERE \\\"UUID\\\" = '${TR5_DOI_N}'" >/dev/null
+api_pass "forced delete of a folder holding a read-only network or one with a DOI → 403, nothing deleted"
+
+trash_ok DELETE "${TR_A}" "${BASE_URL}/v3/files/folders/${TR5_RO_F}?force=true&permanent=true"
+trash_expect_state network "${TR5_RO_N}" gone "trash 5: the network is deleted with the folder once it is no longer read-only"
+api_pass "the folder can be deleted once no network in it is read-only"
+
 # ══════════════════════════════════════════════════════════════════════════════
 # 6. A permanent forced delete: files go with the rows, trashed items are moved out
 # ══════════════════════════════════════════════════════════════════════════════

@@ -1140,10 +1140,11 @@ public class TestPostgresFolderDAO {
     @Test
     public void softForceDeleteReportsTheWholeSubtree() throws Exception {
         // Query order: descendants(FOLDER) -> [SUBFOLDER], descendants(SUBFOLDER) -> [], the check for
-        // other owners' networks -> none, then the network ids parented in the tree, then the
-        // shortcut ids.
+        // other owners' networks -> none, the check for read-only or locked networks -> none, then
+        // the network ids parented in the tree, then the shortcut ids.
         Connection conn = connectionYielding(
                 uuidRows(SUBFOLDER),
+                uuidRows(),
                 uuidRows(),
                 uuidRows(),
                 uuidRows(NETWORK),
@@ -1164,6 +1165,7 @@ public class TestPostgresFolderDAO {
                 uuidRows(SUBFOLDER),
                 uuidRows(),
                 uuidRows(),
+                uuidRows(),
                 uuidRows(NETWORK),
                 uuidRows(SHORTCUT));
 
@@ -1178,11 +1180,12 @@ public class TestPostgresFolderDAO {
     public void deleteReportsNestedDescendantsAtEveryDepth() throws Exception {
         UUID grandchild = UUID.fromString("55555555-5555-5555-5555-555555555555");
         // descendants(FOLDER) -> [SUBFOLDER]; descendants(SUBFOLDER) -> [grandchild];
-        // descendants(grandchild) -> []; the check for other owners' networks; then the network and
-        // shortcut queries.
+        // descendants(grandchild) -> []; the checks for other owners' networks and for read-only or
+        // locked ones; then the network and shortcut queries.
         Connection conn = connectionYielding(
                 uuidRows(SUBFOLDER),
                 uuidRows(grandchild),
+                uuidRows(),
                 uuidRows(),
                 uuidRows(),
                 uuidRows(),
@@ -1275,6 +1278,38 @@ public class TestPostgresFolderDAO {
         FakeJdbc jdbc = new FakeJdbc();
         new PostgresFolderDAO(jdbc.connection()).deleteFolder(FOLDER, false, false);
         assertTrue(jdbc.issued(OTHER_OWNERS_NETWORK_CHECK).isEmpty());
+    }
+
+    // ── a forced delete does not take read-only or locked networks with it ────
+
+    private static final String PROTECTED_NETWORK_CHECK = "n.readonly = true OR n.islocked = true";
+
+    @Test
+    public void forcedDeleteIsRefusedWhenTheTreeHoldsAReadOnlyOrLockedNetwork() {
+        UUID locked = UUID.randomUUID();
+        for (boolean permanent : new boolean[] { false, true }) {
+            FakeJdbc jdbc = new FakeJdbc().rows(PROTECTED_NETWORK_CHECK,
+                    FakeJdbc.row(NETWORK, "published", true), FakeJdbc.row(locked, "loading", false));
+
+            ForbiddenOperationException e = assertThrows(ForbiddenOperationException.class,
+                    () -> new PostgresFolderDAO(jdbc.connection()).deleteFolder(FOLDER, true, permanent));
+
+            assertTrue(e.getMessage(), e.getMessage().contains("published (" + NETWORK + ", read-only)"));
+            assertTrue(e.getMessage(), e.getMessage().contains("loading (" + locked + ", locked)"));
+            assertTrue("permanent=" + permanent + ": nothing may be changed",
+                    jdbc.issued("UPDATE").isEmpty() && jdbc.issued("DELETE").isEmpty());
+        }
+    }
+
+    @Test
+    public void theProtectedNetworkCheckLooksAtLiveNetworksAcrossTheWholeTree() throws Exception {
+        FakeJdbc jdbc = new FakeJdbc();
+        new PostgresFolderDAO(jdbc.connection()).deleteFolder(FOLDER, true, false);
+
+        FakeJdbc.Issued check = jdbc.issued(PROTECTED_NETWORK_CHECK).get(0);
+        assertTrue(check.contains("n.parent IN (", "n.is_deleted = false"));
+        assertEquals(List.of((Object) FOLDER), List.copyOf(check.binds().values()));
+        assertTrue(jdbc.indexOf(PROTECTED_NETWORK_CHECK) < jdbc.indexOf("UPDATE"));
     }
 
     // ── a delete claims only what is still live ───────────────────────────────
