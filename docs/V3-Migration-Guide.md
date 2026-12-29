@@ -403,6 +403,21 @@ body (previously unspecified):
   it had before it was deleted.
 - A v2 client that wants its users to be able to undo a delete has to switch to the v3 endpoint.
 
+### Paging: `start` counts blocks in v2 and rows in v3
+
+The paging parameters have the same names in both versions, but `start` means something different:
+
+| | `start` counts | `start=2&size=50` begins at |
+|---|---|---|
+| **v2**, for example `POST /v2/search/network` | blocks of `size` rows | row 100 |
+| **v3**, for example `POST /v3/search/files` and `GET /v3/files/folders/{folderid}/list` | rows | row 2 |
+
+Rows are numbered from 0. To convert a request, multiply: the v3 `start` is the v2 `start` times
+`size`. To read the next page in v3, add `size` to `start`; do not add 1.
+
+A client that keeps its v2 arithmetic gets no error. With `size=50`, `start` values of 0, 1 and 2
+return rows 0–49, 1–50 and 2–51, each with a `200`.
+
 ### Response / model changes
 
 - **`POST /v2/user`** now returns the created `User` object as the response entity (in addition
