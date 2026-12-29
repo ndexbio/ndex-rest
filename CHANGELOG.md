@@ -202,6 +202,11 @@ what is already in the trash. No existing column is changed.
 
 ### Fixed
 
+- **`GET /v2/user/{userid}/networksummary` and `GET /v2/user/{userid}/networkcount` no longer include
+networks in their owner's trash.** A network shared directly with the user was still listed, with its
+name and description, and still counted after its owner moved it to the trash. The share itself is kept,
+so the network is listed again once it is restored. The MCP `get_user_networks` tool changes the same
+way. [#261](https://github.com/ndexbio/ndex-rest/issues/261)
 - **Any signed-in user could restore or permanently delete another user's trashed item** by passing its
 id to `POST /v3/files/trash/restore` or `DELETE /v3/files/trash/{uuid}`.
 - **Restoring a live item moved it to its owner's home folder**, which removed every permission it

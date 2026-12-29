@@ -2097,7 +2097,7 @@ public class PostgresNetworkDAO extends NdexDBDAO implements NetworkDAO {
 				+ "n.edgecount,n.nodecount,n.visibility,n.owner,n.owneruuid,"
 				+ " n.properties, n.\"UUID\", n.is_validated, n.error, n.readonly, n.warnings, un.show_in_homepage, n.subnetworkids,n.solr_idx_lvl,"
 				+ " n.iscomplete, n.ndexdoi, n.certified,n.has_layout, n.has_sample, n.cxformat, n.cx_file_size, n.cx2_file_size, n.parent, n.show_in_trash"
-				+ " from network n, user_network_membership un where un.network_id = n.\"UUID\" and un.user_id = ? ) k order by k.modification_time desc"; 
+				+ " from network n, user_network_membership un where un.network_id = n.\"UUID\" and un.user_id = ? and n.is_deleted = false ) k order by k.modification_time desc"; 
 
 		if ( offset >=0 && limit >0) {
 			sqlStr += " limit " + limit + " offset " + offset;
@@ -2123,7 +2123,7 @@ public class PostgresNetworkDAO extends NdexDBDAO implements NetworkDAO {
 		
 		String sqlStr = "select count(*) from ( select n.\"UUID\" " 
 		+ " from network n where n.owneruuid = ? and n.is_deleted= false " 
-		+ " union select n2.\"UUID\" from network n2, user_network_membership un where un.network_id = n2.\"UUID\" and un.user_id = ? ) k"; 
+		+ " union select n2.\"UUID\" from network n2, user_network_membership un where un.network_id = n2.\"UUID\" and un.user_id = ? and n2.is_deleted = false ) k"; 
 
 		try (PreparedStatement p = db.prepareStatement(sqlStr)) {
 			p.setObject(1, userId);
