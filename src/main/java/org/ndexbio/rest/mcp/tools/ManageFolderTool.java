@@ -133,6 +133,7 @@ public class ManageFolderTool {
                 "Rejected, deleting nothing, while the folder contains a network owned by another " +
                 "user: only a network's owner can delete it. Shortcuts and subfolders owned by " +
                 "other users do not block the delete and are deleted with the folder. " +
+                "Also rejected while the folder contains a read-only or locked network. " +
                 "When false or omitted, deletion is rejected if the folder is non-empty. " +
                 "Applicable only when mode='delete'. Defaults to false.\n\n" +
                 "Examples: false, true"))

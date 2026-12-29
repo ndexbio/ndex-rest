@@ -247,6 +247,8 @@ public class FolderServiceV3 extends NdexService {
                             and deletes nothing. Only a network's owner can delete it, so the owners must move or delete
                             those networks first. Shortcuts and subfolders owned by other users do not block the delete;
                             they are deleted along with the folder.
+                          - force=true while the folder tree holds a read-only or locked network: Returns 403 Forbidden
+                            and deletes nothing. A network with a DOI is always read-only. The message names the networks.
 
                           Deletion Behavior:
                           - Logical delete (permanent=false):
@@ -270,7 +272,7 @@ public class FolderServiceV3 extends NdexService {
             @ApiResponse(responseCode = "204", description = "Folder deleted"),
             @ApiResponse(responseCode = "400", description = "Invalid request"),
             @ApiResponse(responseCode = "401", description = "Unauthorized"),
-            @ApiResponse(responseCode = "403", description = "force=true and the folder tree holds a network owned by another user"),
+            @ApiResponse(responseCode = "403", description = "force=true and the folder tree holds a network that is owned by another user, read-only or locked"),
             @ApiResponse(responseCode = "404", description = "Folder not found")
     })
 	@Produces(MediaType.APPLICATION_JSON)

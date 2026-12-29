@@ -265,7 +265,8 @@ And two are broader than you may expect:
 - `DELETE /v2/networkset/{id}` deletes the folder's *contents*, not just the set header. Networks
   you moved into the folder go to the trash with it. It is refused with `403` while the folder holds a
   network that belongs to another user, since only a network's owner can delete it; shortcuts to
-  other users' networks do not block it.
+  other users' networks do not block it. It is also refused with `403` while the folder holds a
+  read-only or locked network, which includes every network with a DOI.
 - **`POST /{id}/members` accepts anyone who may write into the folder**, not only the set's owner.
   A set is a folder, so adding a member is creating a shortcut in that folder, and it follows the
   same rule as `POST /v3/files/shortcuts`: you must own the folder or hold `write` on it. A user

@@ -74,6 +74,14 @@ network's owner can delete it; a forced folder delete was the one way around tha
 move or delete those networks first. `DELETE /v2/networkset/{networksetid}` follows the same rule.
   - Shortcuts and subfolders owned by other users do not block the delete. They go to the trash with
   the folder and come back with it.
+- **`DELETE /v3/files/folders/{folderid}?force=true` is also refused with `403` while the folder holds a
+read-only or locked network**, with or without `permanent=true`, and deletes nothing. Such a network
+cannot be deleted directly, and a network with a DOI stays read-only for good, so a forced folder delete
+was a way to delete a published network. The message names up to 10 of the networks that block the
+delete. `DELETE /v2/networkset/{networksetid}` follows the same rule.
+[#245](https://github.com/ndexbio/ndex-rest/issues/245)
+  - A read-only network without a DOI can be made writable again, or moved out of the folder. A locked
+  network is being updated: try again when the update is done.
 - **A forced folder delete leaves alone what is already in the trash.** An item inside the folder that
 was deleted on its own keeps its own trash entry and its own timestamp. With `permanent=true` it is
 moved to its owner's home folder, where it stays in the trash, instead of being deleted with the

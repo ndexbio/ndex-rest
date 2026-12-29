@@ -571,8 +571,8 @@ In the API, we will add a new **files** endpoint in NDEx to handle folders and s
   Response: 204 No Content   
 
   With force=true the delete is refused with `403 Forbidden`, and nothing is deleted, while the
-  folder tree holds a network owned by another user. Shortcuts and subfolders owned by other users
-  do not block the delete. See [Trash bin](#trash-bin).
+  folder tree holds a network owned by another user, or a network that is read-only or locked.
+  Shortcuts and subfolders owned by other users do not block the delete. See [Trash bin](#trash-bin).
     
 * Delete a shortcut `DELETE /v3/files/shortcuts/<UUID>?permanent=<true|false>`
   
@@ -1080,6 +1080,11 @@ Shortcuts and subfolders owned by other users do not block the delete. A shortcu
 and a subfolder holds nothing of its own, so removing them destroys nobody's network. They become
 members of the group and are restored or permanently deleted with the folder. They are not listed
 in their own owner's bin.
+
+**Read-only and locked networks.** These cannot be deleted directly, and a network with a DOI is
+read-only for good. While the folder tree holds a live one, `force=true` is refused with
+`403 Forbidden` and nothing is deleted, with `permanent=true` as well. The message names the
+networks that block the delete.
 
 **The v2 delete is not the trash.** `DELETE /v2/network/{id}` soft-deletes the row, removes the
 network's files, and cannot be undone. The row is left with the same flags as a member, so the
