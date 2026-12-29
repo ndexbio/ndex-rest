@@ -71,6 +71,16 @@ while true; do
 done
 api_pass "POST /v3/search/files → 200 OK, BindingDB UUID found in results (CX2 indexing confirmed)"
 
+step "Requesting paths that do not exist (issue #250)"
+
+for UNKNOWN_PATH in "/v2/nosuchthing" "/v3/nosuchthing"; do
+  CALL_NUM=$((CALL_NUM+1))
+  echo "  API call ${CALL_NUM}: GET ${UNKNOWN_PATH} (expect 404)"
+  UNKNOWN_HTTP=$(curl -s -o /dev/null -w "%{http_code}" "${BASE_URL}${UNKNOWN_PATH}")
+  [[ "${UNKNOWN_HTTP}" == "404" ]] || api_fail "GET ${UNKNOWN_PATH} → HTTP ${UNKNOWN_HTTP} (expected 404)"
+  api_pass "GET ${UNKNOWN_PATH} → 404"
+done
+
 # ── STEP: v3 /search/files neutralizes Solr filter injection (F4) ────────────
 # A crafted accountName that tries to OR-in a match-all clause must be escaped so it
 # cannot widen results past the owner filter. BindingDB (public, confirmed indexed by

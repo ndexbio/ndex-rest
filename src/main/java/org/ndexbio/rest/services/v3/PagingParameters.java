@@ -34,8 +34,8 @@ import org.ndexbio.model.exceptions.BadRequestException;
  * <p><b>The values are bound as strings, and this class converts them.</b> Bound as {@code int}, a
  * value that is not a number ({@code start=abc}) or does not fit ({@code size=2147483648}) fails
  * inside JAX-RS before the resource method runs. That failure is a JAX-RS {@code NotFoundException},
- * which the application's catch-all mapper reports as a 500, so the caller's mistake came back as a
- * server error. Converting here raises NDEx's own {@link BadRequestException} instead, which is a
+ * which the application reports as a 404, as if the path did not exist. Converting here raises
+ * NDEx's own {@link BadRequestException} instead, which is a
  * 400. The values accepted are exactly those {@link Integer#parseInt(String)} accepts, as before; an
  * empty value counts as the parameter left out, which is what an empty {@code size} already meant.
  *

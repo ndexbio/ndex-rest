@@ -348,6 +348,11 @@ from the trash, and the shortcut an ownership transfer leaves behind.
   description states a limit for it".
   - What search does is unchanged. Whether it should refuse a non-positive `size` is part of #266.
   Found in review of [#167](https://github.com/ndexbio/ndex-rest/issues/167).
+- **A request to a path that does not exist is answered with `404`, not `500`.** The body is the usual
+  NDEx error object, with the error code `NDEx_Object_Not_Found_Exception`, so a client can tell a
+  mistyped path from a server fault. The same `404` now answers a query parameter that cannot be
+  converted to its type, such as `start=abc` on the v2 endpoints, which was a `500` too.
+  [#250](https://github.com/ndexbio/ndex-rest/issues/250)
 - **A network upload that fails with a database error no longer leaves its file on disk.**
   `POST /v3/networks` and the MCP upload URL store the uploaded file first and create the network
   afterwards. If the network could not be created (no database connection, the folder could not be
